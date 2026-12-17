@@ -12,6 +12,7 @@ import pystac
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from stage_in import (
+    StageInError,
     download_stac_assets_from_json,
     _build_collection,
     _download_single_item,
@@ -334,13 +335,13 @@ class TestSingleItemDownload:
         }
         
         parent_container = Mock()
-        result = _download_single_item(item_json, str(tmp_path), parent_container)
-        
+        with pytest.raises(StageInError, match="'bad'.*Download failed"):
+            _download_single_item(item_json, str(tmp_path), parent_container)
+
+        # every asset is still attempted, so the error and the log list all failures
         assert mock_get_maap.return_value.download_granule.call_count == 3
-        assert len(result.assets) == 2
-        assert "good1" in result.assets
-        assert "good2" in result.assets
-        assert "bad" not in result.assets
+        result = parent_container.add_item.call_args[0][0]
+        assert set(result.assets) == {"good1", "good2"}
     
     @patch('stage_in._get_maap')
     def test_zero_assets_no_download_calls(self, mock_get_maap, tmp_path):
@@ -630,7 +631,7 @@ class TestSingleItemCatalogAssembly:
     @patch('stage_in._download_single_item')
     @patch('pystac.Catalog.save')
     def test_exception_caught_and_printed(self, mock_save, mock_download, tmp_path, capsys):
-        """An internal exception should be caught and printed (no propagation)."""
+        """An internal exception is printed and then propagated so the job fails."""
         mock_download.side_effect = Exception("Test exception")
 
         item_json = {
@@ -644,7 +645,8 @@ class TestSingleItemCatalogAssembly:
             "assets": {}
         }
         
-        download_stac_item_assets_from_json(item_json, str(tmp_path))
+        with pytest.raises(Exception, match="Test exception"):
+            download_stac_item_assets_from_json(item_json, str(tmp_path))
         
         captured = capsys.readouterr()
         assert "An error occurred" in captured.out
@@ -744,7 +746,7 @@ class TestCollectionCatalogAssembly:
     @patch('stage_in._download_single_item')
     @patch('pystac.Catalog.save')
     def test_exception_caught_and_printed(self, mock_save, mock_download, tmp_path, capsys):
-        """An internal exception should be caught and printed."""
+        """An internal exception is printed and then propagated so the job fails."""
         mock_download.side_effect = Exception("Test collection exception")
 
         collection_json = {
@@ -764,7 +766,8 @@ class TestCollectionCatalogAssembly:
             ]
         }
         
-        download_stac_collection_assets_from_json(collection_json, str(tmp_path))
+        with pytest.raises(Exception, match="Test collection exception"):
+            download_stac_collection_assets_from_json(collection_json, str(tmp_path))
         
         captured = capsys.readouterr()
         assert "An error occurred" in captured.out
@@ -998,8 +1001,8 @@ class TestDaacDirectS3:
         mock_get_maap.return_value.aws.earthdata_s3_credentials.side_effect = Exception("401")
         d = _daac_item(tmp_path)
         del d["assets"]["data"]
-        local = stage_in_download(tmp_path, d)
-        assert "s3_data" not in local.assets
+        with pytest.raises(StageInError, match="s3_data"):
+            stage_in_download(tmp_path, d)
 
     @patch('stage_in.boto3')
     @patch('stage_in._get_maap')
@@ -1023,3 +1026,88 @@ def stage_in_download(tmp_path, item_dict):
     import stage_in
     cat = pystac.Catalog(id="c", description="d")
     return stage_in._download_single_item(item_dict, str(tmp_path), cat)
+
+
+def _item(item_id, assets):
+    return {
+        "type": "Feature", "stac_version": "1.0.0", "id": item_id,
+        "geometry": {"type": "Point", "coordinates": [0, 0]}, "bbox": [0, 0, 1, 1],
+        "properties": {"datetime": "2023-01-01T00:00:00Z"}, "links": [], "assets": assets,
+    }
+
+
+class TestFailOnRequiredAssetError:
+    """A data asset that cannot be downloaded must fail stage-in (and so the job)."""
+
+    @patch('stage_in._get_maap')
+    def test_failed_data_asset_raises_with_asset_and_reason(self, mock_get_maap, tmp_path):
+        mock_get_maap.return_value.download_granule.side_effect = Exception("502 Bad Gateway")
+        item = _item("i1", {"data": {"href": "https://example.com/a.tif", "roles": ["data"]}})
+        with pytest.raises(StageInError) as exc:
+            stage_in_download(tmp_path, item)
+        assert "i1" in str(exc.value) and "'data'" in str(exc.value) and "502 Bad Gateway" in str(exc.value)
+
+    @patch('stage_in._get_maap')
+    def test_asset_without_roles_is_required(self, mock_get_maap, tmp_path):
+        mock_get_maap.return_value.download_granule.side_effect = Exception("boom")
+        with pytest.raises(StageInError):
+            stage_in_download(tmp_path, _item("i1", {"data": {"href": "https://example.com/a.tif"}}))
+
+    @patch('stage_in._get_maap')
+    def test_failed_metadata_asset_does_not_fail(self, mock_get_maap, tmp_path, capsys):
+        def dl(online_access_url, destination_path, overwrite):
+            if online_access_url.endswith(".xml"):
+                raise Exception("404")
+            return str(tmp_path / "ok.tif")
+        mock_get_maap.return_value.download_granule.side_effect = dl
+        item = _item("i1", {
+            "data": {"href": "https://example.com/a.tif", "roles": ["data"]},
+            "metadata": {"href": "https://example.com/a.xml", "roles": ["metadata"]},
+        })
+        local = stage_in_download(tmp_path, item)
+        assert set(local.assets) == {"data"}
+        assert "Skipping optional asset 'metadata'" in capsys.readouterr().out
+
+    @patch('stage_in._get_maap')
+    def test_all_failed_required_assets_are_reported_together(self, mock_get_maap, tmp_path):
+        mock_get_maap.return_value.download_granule.side_effect = Exception("nope")
+        item = _item("i1", {
+            "a": {"href": "https://example.com/a.tif", "roles": ["data"]},
+            "b": {"href": "https://example.com/b.tif", "roles": ["data"]},
+        })
+        with pytest.raises(StageInError, match="2 required asset") as exc:
+            stage_in_download(tmp_path, item)
+        assert "'a'" in str(exc.value) and "'b'" in str(exc.value)
+
+    @patch('stage_in._get_maap')
+    def test_item_wrapper_propagates(self, mock_get_maap, tmp_path):
+        mock_get_maap.return_value.download_granule.side_effect = Exception("nope")
+        item = _item("i1", {"data": {"href": "https://example.com/a.tif", "roles": ["data"]}})
+        with pytest.raises(StageInError):
+            download_stac_item_assets_from_json(item, str(tmp_path / "out"))
+
+    @patch('stage_in._get_maap')
+    def test_collection_tries_every_item_then_fails_naming_the_bad_one(self, mock_get_maap, tmp_path):
+        def dl(online_access_url, destination_path, overwrite):
+            if "bad" in online_access_url:
+                raise Exception("403")
+            return str(tmp_path / "ok.tif")
+        mock_get_maap.return_value.download_granule.side_effect = dl
+        fc = {"type": "FeatureCollection", "id": "c", "features": [
+            _item("bad-item", {"data": {"href": "https://example.com/bad.tif", "roles": ["data"]}}),
+            _item("good-item", {"data": {"href": "https://example.com/good.tif", "roles": ["data"]}}),
+        ]}
+        with pytest.raises(StageInError) as exc:
+            download_stac_collection_assets_from_json(fc, str(tmp_path / "out"))
+        assert "bad-item" in str(exc.value) and "good-item" not in str(exc.value)
+        assert mock_get_maap.return_value.download_granule.call_count == 2  # good item still attempted
+
+    @patch('stage_in.boto3')
+    @patch('stage_in._get_maap')
+    @patch('stage_in._direct_distribution_info', return_value=DAAC_INFO)
+    def test_https_fallback_success_does_not_fail(self, _info, mock_get_maap, mock_boto3, tmp_path, clean_daac_caches):
+        mock_get_maap.return_value.aws.earthdata_s3_credentials.return_value = CREDS
+        mock_boto3.client.return_value.download_file.side_effect = Exception("AccessDenied")
+        mock_get_maap.return_value.download_granule.return_value = str(tmp_path / "daac-item" / "s3_data" / "granule.hdf")
+        local = stage_in_download(tmp_path, _daac_item(tmp_path))
+        assert set(local.assets) == {"data", "s3_data"}
