@@ -56,6 +56,7 @@ jobs:
         echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
 
     - name: Log in to GitHub Container Registry
+      if: github.event_name != 'pull_request'
       uses: docker/login-action@v4
       with:
         registry: ghcr.io
@@ -63,6 +64,7 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
 
     - name: Log in to Private Registry
+      if: github.event_name != 'pull_request'
       uses: docker/login-action@v4
       with:
         registry: ${{ secrets.PRIVATE_REGISTRY_URL }}
@@ -76,7 +78,8 @@ jobs:
       uses: docker/build-push-action@v7
       with:
         platforms: linux/amd64
-        push: true
+        # Pull requests build the image to check it, but publish nothing
+        push: ${{ github.event_name != 'pull_request' }}
         context: .
         file: docker/Dockerfile
         tags: |
