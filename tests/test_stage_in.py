@@ -979,9 +979,10 @@ class TestDaacDirectS3:
         mock_boto3.client.return_value.download_file.side_effect = Exception("AccessDenied")
         mock_get_maap.return_value.download_granule.return_value = str(tmp_path / "daac-item" / "s3_data" / "granule.hdf")
         local = stage_in_download(tmp_path, _daac_item(tmp_path))
-        # s3 asset falls back to https; the https asset is then downloaded as before
-        assert mock_get_maap.return_value.download_granule.call_count == 2
+        # s3 asset falls back to https; the https sibling reuses that file instead of downloading it again
+        mock_get_maap.return_value.download_granule.assert_called_once()
         assert set(local.assets) == {"data", "s3_data"}
+        assert local.assets["data"].href == local.assets["s3_data"].href
 
     @patch('stage_in._get_maap')
     @patch('stage_in._direct_distribution_info', return_value=None)

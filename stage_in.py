@@ -179,7 +179,7 @@ def _download_single_item(item_json_data, output_dir, parent_container):
         key_dir = asset_key.replace("/", "_")
         print(f"  Downloading asset '{asset_key}': {name}")
         if href.startswith(("http://", "https://")) and name in fetched_via_s3:
-            print("    Already downloaded via direct S3, reusing")
+            print("    Already downloaded via its s3:// sibling, reusing")
             local_item.assets[asset_key].href = fetched_via_s3[name]
             continue
         try:
@@ -187,14 +187,15 @@ def _download_single_item(item_json_data, output_dir, parent_container):
             os.makedirs(asset_dir, exist_ok=True)
             try:
                 dest = _download_asset(href, asset_dir, cmr_ref)
-                if _is_daac_s3(href):
-                    fetched_via_s3[name] = os.path.join(key_dir, os.path.basename(dest))
             except Exception as e:
                 fallback = https_by_name.get(name) if _is_daac_s3(href) else None
                 if not fallback:
                     raise
                 print(f"    Direct S3 failed ({e}); falling back to https")
                 dest = _download_asset(fallback, asset_dir, cmr_ref)
+            if _is_daac_s3(href):
+                # Covers both direct S3 and the https fallback, so the https sibling is not fetched again
+                fetched_via_s3[name] = os.path.join(key_dir, os.path.basename(dest))
             print("Download complete")
             local_item.assets[asset_key].href = os.path.join(key_dir, os.path.basename(dest))
         except Exception as e:
