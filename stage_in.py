@@ -139,6 +139,16 @@ def _download_asset(href, destination_path, cmr_ref=None):
     )
 
 
+class StageInError(RuntimeError):
+    """One or more required STAC assets could not be downloaded."""
+
+
+def _is_required_asset(asset):
+    """Data assets (role 'data', or no roles at all) must download; metadata, thumbnails etc. need not."""
+    roles = asset.roles or []
+    return not roles or "data" in roles
+
+
 def _download_single_item(item_json_data, output_dir, parent_container):
     """
     Downloads assets for a single STAC item and adds it to the parent container.
@@ -170,6 +180,7 @@ def _download_single_item(item_json_data, output_dir, parent_container):
         if asset.href.startswith(("http://", "https://")):
             https_by_name.setdefault(os.path.basename(asset.href), asset.href)
     fetched_via_s3 = {}  # file name -> local relative href, for files already fetched over direct S3
+    failed_required = []  # (asset_key, href, error) for data assets that could not be downloaded
 
     # DAAC s3:// assets first, so an https asset for the same file can reuse the result
     ordered = sorted(item.assets.items(), key=lambda kv: not _is_daac_s3(kv[1].href))
@@ -201,9 +212,18 @@ def _download_single_item(item_json_data, output_dir, parent_container):
         except Exception as e:
             print(f"    Error downloading {asset_key}: {e}")
             local_item.assets.pop(asset_key, None)
+            if _is_required_asset(asset):
+                failed_required.append((asset_key, href, e))
+            else:
+                print(f"    Skipping optional asset '{asset_key}' (roles: {asset.roles})")
 
     local_item.make_asset_hrefs_relative()
     parent_container.add_item(local_item)
+    if failed_required:
+        details = "; ".join(f"'{key}' ({href}): {err}" for key, href, err in failed_required)
+        raise StageInError(
+            f"Item {item.id}: {len(failed_required)} required asset(s) could not be downloaded: {details}"
+        )
     return local_item
 
 
@@ -317,6 +337,7 @@ def download_stac_item_assets_from_json(item_json_data, output_dir="local_stac_c
 
     except Exception as e:
         print(f"An error occurred: {e}")
+        raise
 
 
 def download_stac_collection_assets_from_json(collection_json_data, output_dir="local_stac_catalog"):
@@ -347,8 +368,14 @@ def download_stac_collection_assets_from_json(collection_json_data, output_dir="
         # Download assets for each feature and add to collection
         features = collection_json_data.get("features", [])
         print(f"Processing FeatureCollection with {len(features)} items")
+        failures = []
         for feature in features:
-            _download_single_item(feature, output_dir, collection)
+            try:
+                _download_single_item(feature, output_dir, collection)
+            except StageInError as e:
+                failures.append(str(e))
+        if failures:
+            raise StageInError("\n".join(failures))
 
         # Add collection to root catalog and save
         root_catalog.add_child(collection)
@@ -357,6 +384,7 @@ def download_stac_collection_assets_from_json(collection_json_data, output_dir="
 
     except Exception as e:
         print(f"An error occurred: {e}")
+        raise
 
 
 def download_stac_assets_from_json(json_data, output_dir="local_stac_catalog"):
