@@ -3,7 +3,7 @@ Record the CPU, memory, disk and network use of the containers cwltool starts.
 
 cwltool writes each container's ID to a *.cid file (--cidfile-dir). This process
 watches that directory, follows Docker's live stats for every container, and writes
-one _docker_stats.json for the whole job. HySDS adds that file to
+one container_docker_stats.json for the whole job. HySDS adds that file to
 job.job_info.metrics.usage_stats when the job ends.
 
 The layout is the cgroup v1 one that the HySDS dashboards and the MAAP API read.
@@ -13,6 +13,7 @@ Usage: container_stats.py <cidfile_dir>    (stop with SIGTERM)
 
 import json
 import os
+import re
 import signal
 import sys
 import threading
@@ -21,7 +22,10 @@ from pathlib import Path
 
 import docker
 
-OUTPUT_NAME = "_docker_stats.json"
+# HySDS reads any file ending in _docker_stats.json. Its triage step copies _* files
+# of failed jobs into a subfolder, so a leading "_" would count those jobs twice.
+OUTPUT_NAME = "container_docker_stats.json"
+CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 SCAN_SECONDS = 0.2
 SAVE_SECONDS = 10
 STOP_WAIT_SECONDS = 2
@@ -30,11 +34,21 @@ STOP_WAIT_SECONDS = 2
 MAX_LONG = 2**63 - 1
 
 
-def memory_without_cache(memory):
-    """Memory in use minus inactive file cache, as `docker stats` calculates it."""
+def memory_needed(memory):
+    """
+    Memory the container can't do without, for choosing a machine size.
+
+    Leaves out cache the kernel frees when memory runs short: file contents (active
+    and inactive) and file metadata. `docker stats` leaves out only inactive files.
+    Shared memory and tmpfs still count, so don't subtract the "file" total here.
+    """
     details = memory.get("stats") or {}
-    inactive = details.get("total_inactive_file", details.get("inactive_file", 0))
-    return max(memory["usage"] - inactive, 0)
+    prefix = "total_" if "total_inactive_file" in details else ""  # cgroup v1
+    cache = sum(
+        details.get(name, 0)
+        for name in (f"{prefix}active_file", f"{prefix}inactive_file", "slab_reclaimable")
+    )
+    return max(memory["usage"] - cache, 0)
 
 
 class JobStats:
@@ -62,7 +76,7 @@ class JobStats:
             return
         with self._lock:
             self._last[cid] = sample
-            self._running[cid] = memory_without_cache(memory)
+            self._running[cid] = memory_needed(memory)
             # Steps can overlap, so the job's peak is the highest combined value
             self._peak_memory = max(self._peak_memory, sum(self._running.values()))
             self._updated = time.monotonic()
@@ -72,7 +86,7 @@ class JobStats:
             self._running.pop(cid, None)
 
     def result(self):
-        """The _docker_stats.json content, or None if nothing was measured."""
+        """The content of the stats file, or None if nothing was measured."""
         with self._lock:
             if not self._last:
                 return None
@@ -94,7 +108,7 @@ class JobStats:
 
         cache = memory_detail("file", "cache")
         usage = {
-            "usage": max(memory_without_cache(s["memory_stats"]) for s in samples),
+            "usage": max(memory_needed(s["memory_stats"]) for s in samples),
             "max_usage": peak,
         }
         limit = max(s["memory_stats"].get("limit", 0) for s in samples)
@@ -182,7 +196,7 @@ def save(directory, job):
     result = job.result()
     if result is None:
         return
-    # HySDS picks up any name ending in _docker_stats.json, so the draft must not
+    # The draft's name must not end in _docker_stats.json, or HySDS could read it
     draft = Path(directory, ".container_stats.tmp")
     draft.write_text(json.dumps(result))
     os.replace(draft, Path(directory, OUTPUT_NAME))
@@ -195,16 +209,24 @@ def try_save(directory, job):
         print(f"[container stats] Could not save: {e}", flush=True)
 
 
-def collect(directory, stopping, follower=follow):
+def read_container_id(cidfile):
+    """The ID in a cid file, or None if it is unfinished or some other *.cid file."""
+    try:
+        cid = cidfile.read_text().strip()
+    except (OSError, ValueError):
+        return None
+    return cid if CONTAINER_ID.fullmatch(cid) else None
+
+
+def collect(directory, stop_requested, follower=follow):
+    """Collect until stop_requested() is true."""
     job = JobStats()
+    stopping = threading.Event()
     threads = {}
     next_save = time.monotonic() + SAVE_SECONDS
-    while not stopping.is_set():
+    while not stop_requested():
         for cidfile in Path(directory).glob("*.cid"):
-            try:
-                cid = cidfile.read_text().strip()
-            except OSError:
-                continue
+            cid = read_container_id(cidfile)
             if cid and cid not in threads:
                 job.container_seen(cid)
                 threads[cid] = threading.Thread(
@@ -214,8 +236,9 @@ def collect(directory, stopping, follower=follow):
         if time.monotonic() >= next_save:
             try_save(directory, job)
             next_save = time.monotonic() + SAVE_SECONDS
-        stopping.wait(SCAN_SECONDS)
+        time.sleep(SCAN_SECONDS)
 
+    stopping.set()
     deadline = time.monotonic() + STOP_WAIT_SECONDS
     for thread in threads.values():
         thread.join(max(0, deadline - time.monotonic()))
@@ -223,6 +246,8 @@ def collect(directory, stopping, follower=follow):
 
 
 if __name__ == "__main__":
-    stop_requested = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: stop_requested.set())
-    collect(sys.argv[1], stop_requested)
+    # The handler only records the signal. It interrupts the main thread, so taking a
+    # lock here (as Event.set() does) could deadlock with that thread.
+    signals = []
+    signal.signal(signal.SIGTERM, lambda signum, _: signals.append(signum))
+    collect(sys.argv[1], lambda: bool(signals))

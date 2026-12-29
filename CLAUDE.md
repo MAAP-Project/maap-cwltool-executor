@@ -73,11 +73,13 @@ Failures are loud: unreadable `_job.json` or `_context.json`, missing username, 
 
 ## Container Resource Use
 
-`dps_wrapper.sh` runs `container_stats.py` in the background. It finds containers through cwltool's `*.cid` files, follows Docker's live stats (about one sample a second), and saves `_docker_stats.json` every 10 seconds and at the end. HySDS adds it to `job.job_info.metrics.usage_stats`.
+`dps_wrapper.sh` runs `container_stats.py` in the background. It finds containers through cwltool's `*.cid` files, follows Docker's live stats (about one sample a second), and saves `container_docker_stats.json` every 10 seconds and at the end. HySDS adds it to `job.job_info.metrics.usage_stats`.
 
 - One file per job, with all steps combined, because the MAAP API reads only `usage_stats[0]`.
 - The layout is cgroup v1 style because the HySDS dashboards and the MAAP API read those fields. Disk I/O must keep all five entries (Read, Write, Sync, Async, Total); one without a `value` was not measured.
-- `max_usage` excludes inactive file cache, unlike older v5 records. Spikes shorter than a second can be missed.
+- `max_usage` is for choosing a machine size: the memory a job can't do without. It excludes cache the kernel can free (active and inactive files, file metadata), so it is lower than `docker stats` and older v5 records. Memory-mapped files count as cache; shared memory doesn't.
+- Sampling misses memory spikes shorter than about a second, up to the last second of CPU and disk use, and most of the use of steps shorter than a second. Leave headroom when sizing.
+- Keep the file name free of a leading `_`: HySDS triage copies `_*` files of failed jobs into a subfolder, and would count them twice.
 - Don't copy the file into output datasets: HySDS searches the whole job directory and would count it twice.
 - A collector failure never changes the job's exit code.
 

@@ -16,6 +16,7 @@ import container_stats
 from container_stats import JobStats, collect, follow, save
 
 MB = 1024 * 1024
+CID = "a" * 64
 
 
 def sample(usage=100 * MB, inactive=0, cpu=10, read=None, write=None, limit=1024 * MB):
@@ -57,15 +58,21 @@ def io(result):
     return {e["op"]: e.get("value") for e in result["cgroups"]["blkio_stats"]["io_service_bytes_recursive"]}
 
 
-def test_peak_memory_excludes_file_cache():
-    result = job_with(a=[sample(usage=100 * MB), sample(usage=900 * MB, inactive=700 * MB)]).result()
-    assert memory(result)["usage"]["max_usage"] == 200 * MB
+def test_peak_memory_excludes_cache_the_kernel_can_free():
+    s = sample(usage=1000 * MB)
+    s["memory_stats"]["stats"] = {
+        "anon": 200 * MB, "shmem": 50 * MB, "file": 700 * MB,
+        "inactive_file": 400 * MB, "active_file": 250 * MB, "slab_reclaimable": 60 * MB,
+    }
+    result = job_with(a=[sample(usage=100 * MB), s]).result()
+    # Shared memory is part of "file" but can't be freed, so it still counts
+    assert memory(result)["usage"]["max_usage"] == 290 * MB
     assert memory(result)["cache"] == 700 * MB
 
 
 def test_cgroup_v1_cache_field_is_used():
     s = sample(usage=100)
-    s["memory_stats"]["stats"] = {"total_inactive_file": 40, "inactive_file": 1, "cache": 50, "rss": 60}
+    s["memory_stats"]["stats"] = {"total_inactive_file": 30, "total_active_file": 10, "inactive_file": 1, "cache": 50, "rss": 60}
     result = job_with(a=[s]).result()
     assert memory(result)["usage"]["max_usage"] == 60
     assert memory(result)["stats"] == {"cache": 50, "rss": 60}
@@ -109,10 +116,12 @@ def test_no_file_when_nothing_was_measured(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-def test_save_leaves_only_the_file_hysds_reads(tmp_path):
+def test_save_leaves_one_file_that_hysds_reads_once(tmp_path):
     save(tmp_path, job_with(a=[sample()], b=[EXITED]))
-    assert [p.name for p in tmp_path.iterdir()] == ["_docker_stats.json"]
-    saved = json.loads((tmp_path / "_docker_stats.json").read_text())
+    (path,) = tmp_path.iterdir()
+    assert path.name.endswith("_docker_stats.json")  # what HySDS looks for
+    assert not path.name.startswith("_")  # what HySDS triage copies
+    saved = json.loads(path.read_text())
     assert (saved["containers_seen"], saved["containers_measured"]) == (2, 1)
 
 
@@ -148,28 +157,52 @@ def test_follow_stops_when_the_container_is_gone():
 def test_collect_saves_while_the_job_is_still_running(tmp_path, monkeypatch):
     monkeypatch.setattr(container_stats, "SAVE_SECONDS", 0.1)
     stopping = threading.Event()
-    (tmp_path / "1.cid").write_text("abc")
-    runner = threading.Thread(target=collect, args=(tmp_path, stopping, lambda cid, job, _: job.add(cid, sample())))
+    output = tmp_path / container_stats.OUTPUT_NAME
+    (tmp_path / "0.cid").write_bytes(b"\xff\xfe")  # an algorithm output, not a container ID
+    (tmp_path / "1.cid").write_text(CID)
+    runner = threading.Thread(target=collect, args=(tmp_path, stopping.is_set, lambda cid, job, _: job.add(cid, sample())))
     runner.start()
     try:
         deadline = time.monotonic() + 10
-        while not (tmp_path / "_docker_stats.json").exists() and time.monotonic() < deadline:
+        while not output.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
-        assert (tmp_path / "_docker_stats.json").exists()
+        assert json.loads(output.read_text())["containers_seen"] == 1
         assert runner.is_alive()
     finally:
         stopping.set()
         runner.join()
 
 
-@pytest.mark.parametrize("job_exit", [0, 1, 7])
-@pytest.mark.parametrize("collector", ["exec sleep 30", "exit 3"])
+@pytest.mark.parametrize("content", [CID[:20], "", "not a container"])
+def test_other_cid_files_are_ignored(tmp_path, content):
+    path = tmp_path / "x.cid"
+    path.write_text(content)
+    assert container_stats.read_container_id(path) is None
+
+
+def test_sigterm_stops_the_collector_cleanly(tmp_path):
+    process = subprocess.Popen([sys.executable, ROOT / "container_stats.py", tmp_path])
+    try:
+        time.sleep(1.5)
+        assert process.poll() is None
+        process.terminate()
+        assert process.wait(timeout=5) == 0
+    finally:
+        process.kill()
+
+
+STUCK = "trap '' TERM; while :; do sleep 1; done"
+
+
+@pytest.mark.parametrize("job_exit, collector", [
+    (0, "exec sleep 30"), (1, "exec sleep 30"), (0, "exit 3"), (7, "exit 3"), (0, STUCK), (1, STUCK),
+])
 def test_wrapper_keeps_the_job_exit_code(tmp_path, job_exit, collector):
-    """The collector must never change a job's result, even when it crashes."""
+    """The collector must never change or hold up a job, even when it crashes or gets stuck."""
     wrapper = (ROOT / "dps_wrapper.sh").read_text()
     block = re.search(r"# Record container resource use.*?trap stop_container_stats EXIT\n", wrapper, re.S).group()
     (tmp_path / "python").write_text(f"#!/bin/bash\n{collector}\n")
     (tmp_path / "python").chmod(0o755)
     script = f"set -ex\nPATH={tmp_path}:$PATH\n{block}\nsleep 0.3\n(exit {job_exit})\n"
-    done = subprocess.run(["bash", "-c", script], capture_output=True, timeout=10)
+    done = subprocess.run(["bash", "-c", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
     assert done.returncode == job_exit
