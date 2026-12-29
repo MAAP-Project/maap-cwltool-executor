@@ -169,6 +169,16 @@ def test_timeline_of_a_long_job_fits_in_the_console(tmp_path, monkeypatch):
     assert (tmp_path / container_stats.TIMELINE_NAME).stat().st_size < 700_000
 
 
+def test_cores_available_is_reported_only_when_known(tmp_path):
+    s = sample()
+    assert "cpu_cores_available" not in job_with(a=[s]).result()
+    s["cpu_stats"]["online_cpus"] = 4
+    job = job_with(a=[s])
+    container_stats.add_timeline_row(tmp_path, job)
+    assert job.result()["cpu_cores_available"] == 4
+    assert timeline(tmp_path)[0]["cpu_cores_available"] == "4"
+
+
 def test_timeline_leaves_unmeasured_disk_io_blank(tmp_path):
     container_stats.add_timeline_row(tmp_path, job_with(a=[sample()]))
     (row,) = timeline(tmp_path)

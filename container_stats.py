@@ -137,7 +137,7 @@ class JobStats:
             memory,
             limit if 0 < limit <= MAX_LONG else "",
             round(rates["cpu"], 2),
-            max(s["cpu_stats"].get("online_cpus", 0) for s in samples) or "",
+            cores_available(samples) or "",
             rate("Read"),
             rate("Write"),
             rate("rx_bytes"),
@@ -201,6 +201,8 @@ class JobStats:
             "containers_seen": seen,
             "containers_measured": len(samples),
         }
+        if cores_available(samples):
+            result["cpu_cores_available"] = cores_available(samples)
         if disk:
             # OpenSearch can't add up disk_io()'s entries by operation, but it can these
             result["disk"] = {
@@ -208,6 +210,11 @@ class JobStats:
                 "write_bytes": disk.get("Write", 0),
             }
         return result
+
+
+def cores_available(samples):
+    """CPU cores on the machine, or 0 if Docker didn't say."""
+    return max(s["cpu_stats"].get("online_cpus", 0) for s in samples)
 
 
 def network_bytes(samples):
