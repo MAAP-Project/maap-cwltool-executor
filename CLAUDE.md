@@ -22,6 +22,7 @@ The system follows a job execution pipeline:
 - **create_inputs.py**: Parses CWL files to understand required inputs, maps HySDS job parameters to CWL format, handles STAC item localization for Directory inputs
 - **stage_in.py**: Downloads STAC item assets using maap-py library, creates local STAC catalogs with relative paths
 - **dps_wrapper.sh**: Main execution script that sets up MAAP environment, downloads CWL files from S3, executes cwltool with proper parameters
+- **container_stats.py**: Runs in the background during cwltool and records container resource use (see Container Resource Use)
 - **stage_out.py**: Discovers actual output paths from CWL output definitions using glob patterns, validates and extracts metadata from STAC catalogs
 - **hysds_metadata.py**: Centralizes HySDS metadata creation logic, handles both STAC and non-STAC outputs
 - **process_outputs.py**: Processes multiple CWL outputs, creates timestamped HySDS datasets, and generates metadata files directly using hysds_metadata module
@@ -33,6 +34,7 @@ Core dependencies are defined in `environment.yaml`:
 - cwl_utils==0.35 (for CWL parsing)
 - pystac (STAC catalog handling)
 - maap-py (MAAP API integration)
+- docker (Docker SDK, for container stats)
 - pyyaml, nodejs
 
 ## Development Commands
@@ -68,6 +70,16 @@ bucket = `output_bucket` or `$DEFAULT_OUTPUT_BUCKET`; prefix = `output_prefix` o
 Both are always written (non-empty) to every `.met.json`, because HySDS formats the publish location from them and a missing key fails publish.
 Failures are loud: unreadable `_job.json` or `_context.json`, missing username, missing default bucket, or an invalid bucket/prefix raise `OutputTargetError`.
 `validate_output_target.py` runs first in `dps_wrapper.sh` (before any compute) to fail fast. Local checks only; no bucket probing. Authorization is the API's job.
+
+## Container Resource Use
+
+`dps_wrapper.sh` runs `container_stats.py` in the background. It finds containers through cwltool's `*.cid` files, follows Docker's live stats (about one sample a second), and saves `_docker_stats.json` every 10 seconds and at the end. HySDS adds it to `job.job_info.metrics.usage_stats`.
+
+- One file per job, with all steps combined, because the MAAP API reads only `usage_stats[0]`.
+- The layout is cgroup v1 style because the HySDS dashboards and the MAAP API read those fields. Disk I/O must keep all five entries (Read, Write, Sync, Async, Total); one without a `value` was not measured.
+- `max_usage` excludes inactive file cache, unlike older v5 records. Spikes shorter than a second can be missed.
+- Don't copy the file into output datasets: HySDS searches the whole job directory and would count it twice.
+- A collector failure never changes the job's exit code.
 
 ## CWL Input Types
 
