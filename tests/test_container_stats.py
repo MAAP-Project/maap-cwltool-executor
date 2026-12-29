@@ -1,3 +1,4 @@
+import csv
 import json
 import re
 import subprocess
@@ -13,6 +14,7 @@ ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
 import container_stats
+import process_outputs
 from container_stats import JobStats, collect, follow, save
 
 MB = 1024 * 1024
@@ -118,8 +120,102 @@ def test_no_number_is_too_big_for_opensearch():
     assert "limit" not in memory(result)["usage"]
 
 
+def timeline(directory):
+    with open(directory / container_stats.TIMELINE_NAME) as f:
+        return list(csv.DictReader(f))
+
+
+def test_timeline_rows_hold_the_peak_and_average_rates_since_the_last_row(tmp_path, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(container_stats.time, "monotonic", lambda: clock[0])
+    job = JobStats()
+    job.container_seen("a")
+
+    def add(second, usage, cpu_seconds, read):
+        clock[0] = 100.0 + second
+        job.add("a", sample(usage, cpu=cpu_seconds * 10**9, read=read, write=0))
+
+    add(5, 900, 10, 50)
+    add(10, 300, 20, 100)
+    container_stats.add_timeline_row(tmp_path, job)
+    container_stats.add_timeline_row(tmp_path, job)  # nothing new, so no row
+    add(20, 200, 25, 400)
+    container_stats.add_timeline_row(tmp_path, job)
+
+    first, second = timeline(tmp_path)
+    assert tuple(first) == container_stats.TIMELINE_COLUMNS
+    assert (first["memory_bytes"], first["cpu_cores"], first["disk_read_bytes_per_sec"]) == ("900", "2.0", "10")
+    assert (second["memory_bytes"], second["cpu_cores"], second["disk_read_bytes_per_sec"]) == ("200", "0.5", "30")
+    assert (second["memory_limit_bytes"], second["disk_write_bytes_per_sec"]) == (str(1024 * MB), "0")
+
+
+def test_timeline_of_a_long_job_fits_in_the_console(tmp_path, monkeypatch):
+    """The MAAP console only shows text files under 1 MB."""
+    clock = [0.0]
+    ten_days = 10 * 24 * 3600
+    monkeypatch.setattr(container_stats.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(container_stats.time, "sleep", lambda _: clock.__setitem__(0, clock[0] + 10))
+    monkeypatch.setattr(container_stats, "save", lambda *_: None)
+    job = JobStats()
+    monkeypatch.setattr(container_stats, "JobStats", lambda: job)
+    job.container_seen("a")
+
+    def stop_requested():
+        job.add("a", sample(cpu=int(clock[0] * 64e9), read=int(clock[0] * 10**10), write=int(clock[0] * 10**10)))
+        return clock[0] > ten_days
+
+    collect(tmp_path, stop_requested)
+    assert 4000 < len(timeline(tmp_path)) < 7000
+    assert (tmp_path / container_stats.TIMELINE_NAME).stat().st_size < 700_000
+
+
+def test_cores_available_is_reported_only_when_known(tmp_path):
+    s = sample()
+    assert "cpu_cores_available" not in job_with(a=[s]).result()
+    s["cpu_stats"]["online_cpus"] = 4
+    job = job_with(a=[s])
+    container_stats.add_timeline_row(tmp_path, job)
+    assert job.result()["cpu_cores_available"] == 4
+    assert timeline(tmp_path)[0]["cpu_cores_available"] == "4"
+
+
+def test_timeline_leaves_unmeasured_disk_io_blank(tmp_path):
+    container_stats.add_timeline_row(tmp_path, job_with(a=[sample()]))
+    (row,) = timeline(tmp_path)
+    assert row["disk_read_bytes_per_sec"] == row["disk_write_bytes_per_sec"] == ""
+
+
+def test_timeline_is_complete_as_soon_as_the_container_finishes(tmp_path):
+    """The outputs are staged while the collector is still running."""
+    stopping = threading.Event()
+    (tmp_path / "1.cid").write_text(CID)
+    runner = threading.Thread(target=collect, args=(tmp_path, stopping.is_set, lambda cid, job, _: job.add(cid, sample())))
+    runner.start()
+    try:
+        time.sleep(1)  # well under SAVE_SECONDS
+        assert len(timeline(tmp_path)) == 1
+    finally:
+        stopping.set()
+        runner.join()
+    assert len(timeline(tmp_path)) == 1
+
+
+def test_timeline_is_kept_for_failed_jobs():
+    # HySDS triage copies _* files. It must not look like a stats file, or HySDS would read it.
+    assert container_stats.TIMELINE_NAME.startswith("_")
+    assert not container_stats.TIMELINE_NAME.endswith("_docker_stats.json")
+
+
+def test_timeline_is_copied_into_the_outputs(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / container_stats.TIMELINE_NAME).write_text("time\n")
+    (tmp_path / "out").mkdir()
+    process_outputs.copy_logs("out")
+    assert (tmp_path / "out" / container_stats.TIMELINE_NAME).exists()
+
+
 def test_no_file_when_nothing_was_measured(tmp_path):
-    save(tmp_path, job_with(a=[EXITED]))
+    container_stats.try_save(tmp_path, job_with(a=[EXITED]))
     assert list(tmp_path.iterdir()) == []
 
 
