@@ -89,6 +89,7 @@ def test_steps_in_sequence_add_cpu_but_not_peak_memory():
     assert memory(result)["usage"]["max_usage"] == 300
     assert memory(result)["usage"]["usage"] == 300
     assert io(result) == {"Read": 4, "Write": 6, "Sync": None, "Async": None, "Total": 10}
+    assert result["disk"] == {"read_bytes": 4, "write_bytes": 6}
     assert result["network"] == {"rx_bytes": 14, "tx_bytes": 6}
 
 
@@ -103,6 +104,12 @@ def test_overlapping_steps_add_peak_memory():
 def test_missing_disk_io_is_not_reported_as_zero():
     result = job_with(a=[sample()]).result()
     assert io(result) == dict.fromkeys(["Read", "Write", "Sync", "Async", "Total"])
+    assert "disk" not in result
+
+
+def test_measured_disk_io_of_zero_is_reported():
+    result = job_with(a=[sample(read=0, write=0)]).result()
+    assert result["disk"] == {"read_bytes": 0, "write_bytes": 0}
 
 
 def test_no_number_is_too_big_for_opensearch():

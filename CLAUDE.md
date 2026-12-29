@@ -77,6 +77,7 @@ Failures are loud: unreadable `_job.json` or `_context.json`, missing username, 
 
 - One file per job, with all steps combined, because the MAAP API reads only `usage_stats[0]`.
 - The layout is cgroup v1 style because the HySDS dashboards and the MAAP API read those fields. Disk I/O must keep all five entries (Read, Write, Sync, Async, Total); one without a `value` was not measured.
+- Use `disk.read_bytes` and `disk.write_bytes` in dashboards: OpenSearch can't total the five entries by operation. `disk` is left out when disk I/O was not measured.
 - `max_usage` is for choosing a machine size: the memory a job can't do without. It excludes cache the kernel can free (active and inactive files, file metadata), so it is lower than `docker stats` and older v5 records. Memory-mapped files count as cache; shared memory doesn't.
 - Sampling misses memory spikes shorter than about a second, up to the last second of CPU and disk use, and most of the use of steps shorter than a second. Leave headroom when sizing.
 - Keep the file name free of a leading `_`: HySDS triage copies `_*` files of failed jobs into a subfolder, and would count them twice.
