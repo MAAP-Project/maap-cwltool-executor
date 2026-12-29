@@ -115,7 +115,8 @@ class JobStats:
         if 0 < limit <= MAX_LONG:
             usage["limit"] = limit
 
-        return {
+        disk = disk_bytes(samples)
+        result = {
             "wall_time": wall_time,
             "user_cpu_time": cpu("usage_in_usermode"),
             "sys_cpu_time": cpu("usage_in_kernelmode"),
@@ -135,7 +136,7 @@ class JobStats:
                         "rss": memory_detail("anon", "rss"),
                     },
                 },
-                "blkio_stats": {"io_service_bytes_recursive": disk_io(samples)},
+                "blkio_stats": {"io_service_bytes_recursive": disk_io(disk)},
             },
             "network": {
                 direction: sum(
@@ -148,16 +149,17 @@ class JobStats:
             "containers_seen": seen,
             "containers_measured": len(samples),
         }
+        if disk:
+            # OpenSearch can't add up disk_io()'s entries by operation, but it can these
+            result["disk"] = {
+                "read_bytes": disk.get("Read", 0),
+                "write_bytes": disk.get("Write", 0),
+            }
+        return result
 
 
-def disk_io(samples):
-    """
-    Bytes read and written, as cgroup v1 style entries.
-
-    The MAAP API needs all five entries to exist. An entry without a value means
-    "not measured": cgroup v2 has no Sync or Async, and rootless Docker may not
-    report disk I/O at all.
-    """
+def disk_bytes(samples):
+    """Bytes by operation, or {} if not measured: rootless Docker may not report disk I/O."""
     totals = {}
     for sample in samples:
         entries = (sample.get("blkio_stats") or {}).get("io_service_bytes_recursive")
@@ -165,8 +167,18 @@ def disk_io(samples):
             op = entry["op"].capitalize()
             if op in ("Read", "Write"):
                 totals[op] = totals.get(op, 0) + entry.get("value", 0)
+    return totals
+
+
+def disk_io(totals):
+    """
+    disk_bytes() as cgroup v1 style entries.
+
+    The MAAP API needs all five entries to exist. An entry without a value means
+    "not measured": cgroup v2 has no Sync or Async.
+    """
     if totals:
-        totals["Total"] = sum(totals.values())
+        totals = {**totals, "Total": sum(totals.values())}
     return [
         {"op": op, "value": totals[op]} if op in totals else {"op": op}
         for op in ("Read", "Write", "Sync", "Async", "Total")
