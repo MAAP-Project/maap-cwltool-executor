@@ -6,6 +6,9 @@ watches that directory, follows Docker's live stats for every container, and wri
 one container_docker_stats.json for the whole job. HySDS adds that file to
 job.job_info.metrics.usage_stats when the job ends.
 
+It also writes _resource_usage.csv, which process_outputs.py copies into the job's
+outputs, so users can see how resource use changed over time.
+
 The layout is the cgroup v1 one that the HySDS dashboards and the MAAP API read.
 
 Usage: container_stats.py <cidfile_dir>    (stop with SIGTERM)
@@ -25,9 +28,27 @@ import docker
 # HySDS reads any file ending in _docker_stats.json. Its triage step copies _* files
 # of failed jobs into a subfolder, so a leading "_" would count those jobs twice.
 OUTPUT_NAME = "container_docker_stats.json"
+# The leading "_" makes HySDS keep this file for failed jobs too
+TIMELINE_NAME = "_resource_usage.csv"
+# Every column can be charted against time as it is. A blank means "not measured".
+TIMELINE_COLUMNS = (
+    "time",
+    "memory_bytes",  # highest since the previous row
+    "memory_limit_bytes",
+    # Averages since the previous row
+    "cpu_cores",
+    "cpu_cores_available",
+    "disk_read_bytes_per_sec",
+    "disk_write_bytes_per_sec",
+    "network_rx_bytes_per_sec",
+    "network_tx_bytes_per_sec",
+)
 CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 SCAN_SECONDS = 0.2
 SAVE_SECONDS = 10
+# Rows get further apart as a job goes on: the MAAP console only shows files under 1 MB.
+# This gives about 3,000 rows for a day and 5,500 for 10 days.
+TIMELINE_JOB_FRACTION = 1 / 1000
 STOP_WAIT_SECONDS = 2
 # OpenSearch "long" limit. Docker reports "unlimited" as a larger number, which
 # would make OpenSearch reject the job record.
@@ -59,6 +80,9 @@ class JobStats:
         self._last = {}  # container ID -> its latest sample
         self._running = {}  # container ID -> memory in use now
         self._peak_memory = 0
+        self._row_memory = None  # peak since the last timeline row, None if no new samples
+        self._row_totals = {}
+        self._row_time = None
         self._seen = set()
         self._started = None
         self._updated = None
@@ -78,12 +102,47 @@ class JobStats:
             self._last[cid] = sample
             self._running[cid] = memory_needed(memory)
             # Steps can overlap, so the job's peak is the highest combined value
-            self._peak_memory = max(self._peak_memory, sum(self._running.values()))
+            in_use = sum(self._running.values())
+            self._peak_memory = max(self._peak_memory, in_use)
+            self._row_memory = max(self._row_memory or 0, in_use)
             self._updated = time.monotonic()
 
     def container_done(self, cid):
         with self._lock:
             self._running.pop(cid, None)
+
+    def timeline_row(self):
+        """Values for TIMELINE_COLUMNS, or None if there is nothing new since the last call."""
+        with self._lock:
+            if self._row_memory is None:
+                return None
+            samples = list(self._last.values())
+            memory, self._row_memory = self._row_memory, None
+            totals = {
+                "cpu": sum(s["cpu_stats"]["cpu_usage"].get("total_usage", 0) for s in samples) / 1e9,
+                **disk_bytes(samples),
+                **network_bytes(samples),
+            }
+            # Samples are about a second apart, so a shorter time would exaggerate the rates
+            seconds = max(self._updated - (self._row_time or self._started), 1)
+            rates = {k: (total - self._row_totals.get(k, 0)) / seconds for k, total in totals.items()}
+            self._row_totals, self._row_time = totals, self._updated
+        limit = max(s["memory_stats"].get("limit", 0) for s in samples)
+
+        def rate(key):
+            return round(rates[key]) if key in rates else ""
+
+        return (
+            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            memory,
+            limit if 0 < limit <= MAX_LONG else "",
+            round(rates["cpu"], 2),
+            max(s["cpu_stats"].get("online_cpus", 0) for s in samples) or "",
+            rate("Read"),
+            rate("Write"),
+            rate("rx_bytes"),
+            rate("tx_bytes"),
+        )
 
     def result(self):
         """The content of the stats file, or None if nothing was measured."""
@@ -138,14 +197,7 @@ class JobStats:
                 },
                 "blkio_stats": {"io_service_bytes_recursive": disk_io(disk)},
             },
-            "network": {
-                direction: sum(
-                    interface.get(direction, 0)
-                    for s in samples
-                    for interface in (s.get("networks") or {}).values()
-                )
-                for direction in ("rx_bytes", "tx_bytes")
-            },
+            "network": network_bytes(samples),
             "containers_seen": seen,
             "containers_measured": len(samples),
         }
@@ -156,6 +208,17 @@ class JobStats:
                 "write_bytes": disk.get("Write", 0),
             }
         return result
+
+
+def network_bytes(samples):
+    return {
+        direction: sum(
+            interface.get(direction, 0)
+            for sample in samples
+            for interface in (sample.get("networks") or {}).values()
+        )
+        for direction in ("rx_bytes", "tx_bytes")
+    }
 
 
 def disk_bytes(samples):
@@ -214,9 +277,21 @@ def save(directory, job):
     os.replace(draft, Path(directory, OUTPUT_NAME))
 
 
-def try_save(directory, job):
+def add_timeline_row(directory, job):
+    row = job.timeline_row()
+    if row is None:
+        return
+    path = Path(directory, TIMELINE_NAME)
+    lines = [row] if path.exists() else [TIMELINE_COLUMNS, row]
+    with path.open("a") as f:
+        f.write("".join(",".join(map(str, line)) + "\n" for line in lines))
+
+
+def try_save(directory, job, with_timeline=True):
     try:
         save(directory, job)
+        if with_timeline:
+            add_timeline_row(directory, job)
     except Exception as e:
         print(f"[container stats] Could not save: {e}", flush=True)
 
@@ -235,7 +310,9 @@ def collect(directory, stop_requested, follower=follow):
     job = JobStats()
     stopping = threading.Event()
     threads = {}
-    next_save = time.monotonic() + SAVE_SECONDS
+    started = time.monotonic()
+    next_save = next_row = started + SAVE_SECONDS
+    finished = 0
     while not stop_requested():
         for cidfile in Path(directory).glob("*.cid"):
             cid = read_container_id(cidfile)
@@ -245,9 +322,16 @@ def collect(directory, stop_requested, follower=follow):
                     target=follower, args=(cid, job, stopping), daemon=True
                 )
                 threads[cid].start()
-        if time.monotonic() >= next_save:
-            try_save(directory, job)
-            next_save = time.monotonic() + SAVE_SECONDS
+        # Also save when a container finishes, because the outputs are staged soon after
+        previously_finished = finished
+        finished = sum(not thread.is_alive() for thread in threads.values())
+        now = time.monotonic()
+        if finished > previously_finished or now >= next_save:
+            row_due = finished > previously_finished or now >= next_row
+            try_save(directory, job, with_timeline=row_due)
+            next_save = now + SAVE_SECONDS
+            if row_due:
+                next_row = now + max(SAVE_SECONDS, (now - started) * TIMELINE_JOB_FRACTION)
         time.sleep(SCAN_SECONDS)
 
     stopping.set()

@@ -82,6 +82,7 @@ Failures are loud: unreadable `_job.json` or `_context.json`, missing username, 
 - Sampling misses memory spikes shorter than about a second, up to the last second of CPU and disk use, and most of the use of steps shorter than a second. Leave headroom when sizing.
 - Keep the file name free of a leading `_`: HySDS triage copies `_*` files of failed jobs into a subfolder, and would count them twice.
 - Don't copy the file into output datasets: HySDS searches the whole job directory and would count it twice.
+- `_resource_usage.csv` is the same data over time, for charts in the MAAP console. It is copied into the outputs next to `_stdout.txt`, and HySDS triage keeps it for failed jobs. It gets a row about every 10 seconds (further apart after 3 hours, to stay under the console's 1 MB limit) and when a container finishes. `memory_bytes` is the peak since the previous row; CPU, disk and network are averages since then. A blank was not measured.
 - A collector failure never changes the job's exit code.
 
 ## CWL Input Types
