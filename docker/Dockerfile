@@ -23,6 +23,7 @@ RUN pip install --no-cache-dir \
     awscli \
     pystac==1.15.2 \
     maap-py==5.1.0 \
+    docker==7.2.0 \
     requests \
     "urllib3>=2"
 
