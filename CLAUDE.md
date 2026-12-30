@@ -92,6 +92,15 @@ The system handles three CWL input types:
 - **File**: Files are referenced by basename, expected to be pre-staged
 - **Primitive types**: Passed through as string values
 
+## Workflow Outputs
+
+When HySDS starts a job as a workflow step (`_job.json` has a `workflow` key), `process_outputs.py --cwl-summary` writes `_workflow_outputs.json` at the job folder root, after the datasets exist. `workflow_outputs.py` builds it from `cwl_summary.json`: the CWL output id is the name; strings, numbers and booleans (or lists of them) become `value_s`, `value_d` and `value_b`; `File`, `File[]`, `Directory` and `Directory[]` get `"class"` and paths relative to the job folder.
+
+- Paths go through the timestamped dataset link `<output_id>-<timestamp>`, not the real folder: the job worker matches paths as text and does not resolve links. A path outside every dataset fails the job.
+- A `File` output inside a `Directory` output belongs to that output's dataset and gets no dataset of its own. A `File` output elsewhere gets one for its parent folder, as before.
+- A null output (an optional output that was not produced) is left out, because no value slot accepts null.
+- Nothing is written when cwltool fails. `--workflow-outputs always` writes the file for jobs outside a workflow too.
+
 ## Output Structure
 
 The system now uses CWL-defined outputs with intelligent discovery:
