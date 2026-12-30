@@ -21,6 +21,7 @@ The system follows a job execution pipeline:
 
 - **create_inputs.py**: Parses CWL files to understand required inputs, maps HySDS job parameters to CWL format, handles STAC item localization for Directory inputs
 - **stage_in.py**: Downloads STAC item assets using maap-py library, creates local STAC catalogs with relative paths
+  - Relative asset hrefs (as `stage_out.py` writes them) are resolved against the URL or path the STAC JSON was loaded from (`base_url`; `create_inputs.py` passes the item URL, `main()` the file path) before any routing. `s3://` uses `posixpath`, because `urllib.parse.urljoin` leaves a relative href alone for `s3`. A relative href with no base fails with `StageInError` naming the asset. In a FeatureCollection a feature's own absolute `self` link is its base, else the collection's URL.
 - **dps_wrapper.sh**: Main execution script that sets up MAAP environment, downloads CWL files from S3, executes cwltool with proper parameters
 - **container_stats.py**: Runs in the background during cwltool and records container resource use (see Container Resource Use)
 - **stage_out.py**: Discovers actual output paths from CWL output definitions using glob patterns, validates and extracts metadata from STAC catalogs
