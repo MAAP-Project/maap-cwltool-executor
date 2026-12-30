@@ -204,12 +204,12 @@ class TestProcessOutputs:
     def target(self, monkeypatch):
         monkeypatch.setenv("DEFAULT_OUTPUT_BUCKET", "maap-ops-workspace")
 
-    def run(self, tmp, summary, outputs, workflow=True, mode="auto"):
+    def run(self, tmp, summary, outputs, workflow=True):
         (tmp / "_job.json").write_text(json.dumps({**JOB, **({"workflow": {"run_id": "r"}} if workflow else {})}))
         (tmp / "_context.json").write_text(json.dumps({"job_specification": {"params": []}}))
         (tmp / "cwl_summary.json").write_text(json.dumps(summary))
         (tmp / "so.json").write_text(json.dumps({"outputs": outputs, "primary_output": outputs[0]["output_dir"]}))
-        return process_outputs.process_outputs("so.json", cwl_summary="cwl_summary.json", workflow_outputs_mode=mode)
+        return process_outputs.process_outputs("so.json", cwl_summary="cwl_summary.json")
 
     def test_directory_and_nested_files(self, job):
         tmp, _ = job
@@ -246,12 +246,22 @@ class TestProcessOutputs:
         assert self.run(tmp, {"result": d(tmp / "output")}, outs, workflow=False)
         assert not (tmp / "_workflow_outputs.json").exists()
 
-    def test_always_mode_writes_for_any_job(self, job):
+    def test_nested_file_keeps_its_own_dataset_outside_a_workflow(self, job):
         tmp, _ = job
+        item = tmp / "output/col/b0001/b0001.json"
+        outs = [{"output_id": "result", "output_dir": str(tmp / "output"), "output_type": "Directory",
+                 "is_directory": True},
+                {"output_id": "item", "output_dir": str(item), "output_type": "File", "is_directory": False}]
+        assert self.run(tmp, {"result": d(tmp / "output"), "item": f(item)}, outs, workflow=False)
+        links = [p for p in tmp.rglob("*") if re.match(r"^(result|item)-\d{8}T\d{12}$", p.name)]
+        assert sorted(p.name.split("-")[0] for p in links) == ["item", "result"]
+
+    def test_unmappable_output_does_not_fail_a_job_outside_a_workflow(self, job):
+        tmp, _ = job
+        (tmp / "stray.txt").write_text("x")
         outs = [{"output_id": "result", "output_dir": str(tmp / "output"), "output_type": "Directory",
                  "is_directory": True}]
-        assert self.run(tmp, {"result": d(tmp / "output")}, outs, workflow=False, mode="always")
-        assert (tmp / "_workflow_outputs.json").exists()
+        assert self.run(tmp, {"result": d(tmp / "output"), "s": f(tmp / "stray.txt")}, outs, workflow=False)
 
     def test_no_summary_means_no_file(self, job):
         tmp, _ = job
@@ -260,7 +270,7 @@ class TestProcessOutputs:
         (tmp / "_job.json").write_text(json.dumps({**JOB, "workflow": {"run_id": "r"}}))
         (tmp / "_context.json").write_text(json.dumps({"job_specification": {"params": []}}))
         (tmp / "so.json").write_text(json.dumps({"outputs": outs, "primary_output": str(tmp / "output")}))
-        assert process_outputs.process_outputs("so.json", cwl_summary="missing.json", workflow_outputs_mode="always")
+        assert process_outputs.process_outputs("so.json", cwl_summary="missing.json")
         assert not (tmp / "_workflow_outputs.json").exists()
 
     def test_unmappable_output_fails_the_job(self, job):
