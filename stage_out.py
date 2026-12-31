@@ -369,6 +369,10 @@ def parse_cwl_summary(summary_file_path: str) -> tuple:
     output_paths = {}
 
     for output_id, output_data in summary.items():
+        if not isinstance(output_data, dict):
+            # strings, numbers, booleans, lists and nulls are not files: they are only workflow outputs
+            LOGGER.info(f"  {output_id}: not a single File/Directory, no dataset (see workflow_outputs.py)")
+            continue
         output_class = output_data.get('class', 'File')
         output_path = output_data.get('path')
 
@@ -398,9 +402,13 @@ def parse_cwl_summary(summary_file_path: str) -> tuple:
     # Build file map from all listings (recursively)
     file_map = {}
     for output_data in summary.values():
-        if output_data.get('class') == 'File' and output_data.get('path'):
-            file_map[output_data['basename']] = output_data['path']
-        file_map.update(_collect_files_from_listing(output_data.get('listing', [])))
+        # a File[] output is a list of File objects
+        for entry in output_data if isinstance(output_data, list) else [output_data]:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get('class') == 'File' and entry.get('path'):
+                file_map[entry['basename']] = entry['path']
+            file_map.update(_collect_files_from_listing(entry.get('listing', [])))
 
     LOGGER.info(f"Parsed {len(output_paths)} output(s) from cwltool summary")
     LOGGER.info(f"Built file map with {len(file_map)} files from cwltool summary")

@@ -21,6 +21,7 @@ The system follows a job execution pipeline:
 
 - **create_inputs.py**: Parses CWL files to understand required inputs, maps HySDS job parameters to CWL format, handles STAC item localization for Directory inputs
 - **stage_in.py**: Downloads STAC item assets using maap-py library, creates local STAC catalogs with relative paths
+  - Relative asset hrefs (as `stage_out.py` writes them) are resolved against the URL or path the STAC JSON was loaded from (`base_url`; `create_inputs.py` passes the item URL, `main()` the file path) before any routing. `s3://` uses `posixpath`, because `urllib.parse.urljoin` leaves a relative href alone for `s3`. A relative href with no base fails with `StageInError` naming the asset. In a FeatureCollection a feature's own absolute `self` link is its base, else the collection's URL.
 - **dps_wrapper.sh**: Main execution script that sets up MAAP environment, downloads CWL files from S3, executes cwltool with proper parameters
 - **container_stats.py**: Runs in the background during cwltool and records container resource use (see Container Resource Use)
 - **stage_out.py**: Discovers actual output paths from CWL output definitions using glob patterns, validates and extracts metadata from STAC catalogs
@@ -91,6 +92,15 @@ The system handles three CWL input types:
 - **Directory**: Treated as STAC items, assets are downloaded and localized
 - **File**: Files are referenced by basename, expected to be pre-staged
 - **Primitive types**: Passed through as string values
+
+## Workflow Outputs
+
+When HySDS starts a job as a workflow step (`_job.json` has a `workflow` key), `process_outputs.py --cwl-summary` writes `_workflow_outputs.json` at the job folder root, after the datasets exist. `workflow_outputs.py` builds it from `cwl_summary.json`: the CWL output id is the name; strings, numbers and booleans (or lists of them) become `value_s`, `value_d` and `value_b`; `File`, `File[]`, `Directory` and `Directory[]` get `"class"` and paths relative to the job folder.
+
+- Paths go through the timestamped dataset link `<output_id>-<timestamp>`, not the real folder: the job worker matches paths as text and does not resolve links. A path outside every dataset fails the job.
+- In a workflow step, a `File` output inside a `Directory` output belongs to that output's dataset and gets no dataset of its own. Outside a workflow it still gets one for its parent folder. A `File` output elsewhere gets one for its parent folder, as before.
+- A null output (an optional output that was not produced) is left out, because no value slot accepts null.
+- Nothing is written when cwltool fails. Nothing is written for a job outside a workflow, so ordinary jobs cannot fail on it.
 
 ## Output Structure
 
