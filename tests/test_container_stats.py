@@ -206,12 +206,10 @@ def test_timeline_is_kept_for_failed_jobs():
     assert not container_stats.TIMELINE_NAME.endswith("_docker_stats.json")
 
 
-def test_timeline_is_copied_into_the_outputs(tmp_path, monkeypatch):
+def test_timeline_is_published_with_the_logs(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / container_stats.TIMELINE_NAME).write_text("time\n")
-    (tmp_path / "out").mkdir()
-    process_outputs.copy_logs("out")
-    assert (tmp_path / "out" / container_stats.TIMELINE_NAME).exists()
+    assert [name for name, _ in process_outputs.log_entries()] == [container_stats.TIMELINE_NAME]
 
 
 def test_no_file_when_nothing_was_measured(tmp_path):

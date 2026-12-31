@@ -6,8 +6,8 @@ watches that directory, follows Docker's live stats for every container, and wri
 one container_docker_stats.json for the whole job. HySDS adds that file to
 job.job_info.metrics.usage_stats when the job ends.
 
-It also writes _resource_usage.csv, which process_outputs.py copies into the job's
-outputs, so users can see how resource use changed over time.
+It also writes _resource_usage.csv, which process_outputs.py publishes with the logs
+(dataset cwl-_logs-<timestamp>), so users can see how resource use changed over time.
 
 The layout is the cgroup v1 one that the HySDS dashboards and the MAAP API read.
 

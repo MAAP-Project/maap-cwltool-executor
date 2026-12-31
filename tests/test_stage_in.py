@@ -33,7 +33,7 @@ class TestDispatcher:
         json_data = {"type": "Feature", "id": "test-item"}
         download_stac_assets_from_json(json_data, "output")
         
-        mock_item.assert_called_once_with(json_data, "output")
+        mock_item.assert_called_once_with(json_data, "output", base_url=None)
         mock_collection.assert_not_called()
     
     @patch('stage_in.download_stac_item_assets_from_json')
@@ -43,7 +43,7 @@ class TestDispatcher:
         json_data = {"type": "FeatureCollection", "features": []}
         download_stac_assets_from_json(json_data, "output")
         
-        mock_collection.assert_called_once_with(json_data, "output")
+        mock_collection.assert_called_once_with(json_data, "output", base_url=None)
         mock_item.assert_not_called()
     
     def test_unsupported_type_raises_value_error(self):

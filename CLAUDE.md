@@ -21,11 +21,12 @@ The system follows a job execution pipeline:
 
 - **create_inputs.py**: Parses CWL files to understand required inputs, maps HySDS job parameters to CWL format, handles STAC item localization for Directory inputs
 - **stage_in.py**: Downloads STAC item assets using maap-py library, creates local STAC catalogs with relative paths
+  - Relative asset hrefs (as `stage_out.py` writes them) are resolved against the URL or path the STAC JSON was loaded from (`base_url`; `create_inputs.py` passes the item URL, `main()` the file path) before any routing. `s3://` uses `posixpath`, because `urllib.parse.urljoin` leaves a relative href alone for `s3`. A relative href with no base fails with `StageInError` naming the asset. In a FeatureCollection a feature's own absolute `self` link is its base, else the collection's URL.
 - **dps_wrapper.sh**: Main execution script that sets up MAAP environment, downloads CWL files from S3, executes cwltool with proper parameters
 - **container_stats.py**: Runs in the background during cwltool and records container resource use (see Container Resource Use)
-- **stage_out.py**: Discovers actual output paths from CWL output definitions using glob patterns, validates and extracts metadata from STAC catalogs
+- **stage_out.py**: Finds the outputs that hold files in the cwltool summary (CWL output definitions and globs only when there is no summary), and extracts metadata from STAC catalogs
 - **hysds_metadata.py**: Centralizes HySDS metadata creation logic, handles both STAC and non-STAC outputs
-- **process_outputs.py**: Processes multiple CWL outputs, creates timestamped HySDS datasets, and generates metadata files directly using hysds_metadata module
+- **process_outputs.py**: Publishes each CWL output key that holds files, and the logs, as its own timestamped HySDS dataset, and generates metadata files using the hysds_metadata module
 
 ## Dependencies
 
@@ -81,8 +82,8 @@ Failures are loud: unreadable `_job.json` or `_context.json`, missing username, 
 - `max_usage` is for choosing a machine size: the memory a job can't do without. It excludes cache the kernel can free (active and inactive files, file metadata), so it is lower than `docker stats` and older v5 records. Memory-mapped files count as cache; shared memory doesn't.
 - Sampling misses memory spikes shorter than about a second, up to the last second of CPU and disk use, and most of the use of steps shorter than a second. Leave headroom when sizing.
 - Keep the file name free of a leading `_`: HySDS triage copies `_*` files of failed jobs into a subfolder, and would count them twice.
-- Don't copy the file into output datasets: HySDS searches the whole job directory and would count it twice.
-- `_resource_usage.csv` is the same data over time, for charts in the MAAP console. It is copied into the outputs next to `_stdout.txt`, and HySDS triage keeps it for failed jobs. It gets a row about every 10 seconds (further apart after 3 hours, to stay under the console's 1 MB limit) and when a container finishes. `memory_bytes` is the peak since the previous row; CPU, disk and network are averages since then. A blank was not measured.
+- Don't put the file into any dataset: HySDS searches the whole job directory and would count it twice.
+- `_resource_usage.csv` is the same data over time, for charts in the MAAP console. It is published with `_stdout.txt` in the logs dataset (see HySDS Dataset Structure), and HySDS triage keeps it for failed jobs. It gets a row about every 10 seconds (further apart after 3 hours, to stay under the console's 1 MB limit) and when a container finishes. `memory_bytes` is the peak since the previous row; CPU, disk and network are averages since then. A blank was not measured.
 - A collector failure never changes the job's exit code.
 
 ## CWL Input Types
@@ -91,6 +92,16 @@ The system handles three CWL input types:
 - **Directory**: Treated as STAC items, assets are downloaded and localized
 - **File**: Files are referenced by basename, expected to be pre-staged
 - **Primitive types**: Passed through as string values
+
+## Workflow Outputs
+
+When HySDS starts a job as a workflow step (`_job.json` has a `workflow` key), `process_outputs.py --cwl-summary` writes `_workflow_outputs.json` at the job folder root, after the datasets exist. `workflow_outputs.py` builds it from `cwl_summary.json`: the CWL output id is the name; strings, numbers and booleans (or lists of them) become `value_s`, `value_d` and `value_b`; `File`, `File[]`, `Directory` and `Directory[]` get `"class"` and paths relative to the job folder.
+
+- Each key refers to files in **its own** dataset `cwl-<output_id>-<timestamp>` (see HySDS Dataset Structure), as a path relative to the job folder starting with that folder name: the job worker matches paths as text and does not resolve links. A `File` is `<dataset>/<file name>`.
+- A `Directory` with a `catalog.json` at its top is `<dataset>/catalog.json`; one without it is the dataset folder. For `Directory[]` this is decided per element (`<dataset>/<element name>[/catalog.json]`), and list order is kept. A `File[]` element is `<dataset>/<element name>`.
+- A key that holds files but has no dataset fails the job. An empty list is written as an empty list (a scatter over it runs no jobs).
+- A null output (an optional output that was not produced) is left out, because no value slot accepts null.
+- Nothing is written when cwltool fails. Nothing is written for a job outside a workflow, so ordinary jobs cannot fail on it.
 
 ## Output Structure
 
@@ -103,34 +114,45 @@ The system now uses CWL-defined outputs with intelligent discovery:
 4. **Fallback Behavior**: Uses default `output` directory when CWL outputs not defined
 
 ### Output Types Handled
-- **File outputs**: Individual files specified by glob patterns
-- **Directory outputs**: 
-  - Regular directories copied as-is
-  - STAC catalogs validated using pystac library
-- **Primitive outputs**: Stored in metadata
+- **File**: that file, plus its `secondaryFiles`
+- **Directory**: its contents (so `catalog.json` stays at the top of the dataset); a STAC catalog is validated with pystac and its metadata goes into `.met.json`
+- **File[], Directory[]**: one entry per element, under its own name. Two elements with the same name fail the job. STAC asset hrefs inside each folder are still made relative to their item, but the dataset carries no STAC metadata in `.met.json`
+- **String, number, boolean, null and empty-list outputs**: no dataset (they only appear in `_workflow_outputs.json`)
 
 ### HySDS Dataset Structure
 
-#### Multiple CWL Outputs
-The system now supports multiple CWL outputs, creating a separate HySDS dataset for each:
+These rules apply to every job, whether or not it is a workflow step.
+
+- Every output key that holds files is **one dataset**, named `cwl-<output key>-<timestamp>` (`%Y%m%dT%H%M%S%f`), created at the top of the job folder. The timestamp is taken once per job, so all datasets of a job share it. It does not have to be STAC.
+- **Overlapping keys are each published in full.** The executor does not check whether one output is inside another or equals another; avoiding duplicate storage is up to the package author.
+- **Logs are their own dataset**: `_stdout.txt`, `_stderr.txt` and `_resource_usage.csv` (those that exist) are published once as `cwl-_logs-<timestamp>`, and are never copied into the output folders. It is made for every job, including one with only string or number outputs.
+- A dataset that cannot be created fails the job.
+- Every dataset, the logs included, has `username`, `algorithm_name`, `algorithm_version`, `tag`, `output_bucket` and `output_prefix` in its `.met.json`: DPS STAC ingestion uses the first `*.met.json` it finds under the job's timestamp folder, which can be the logs' one.
+- `datasets.json` on each cluster must recognise `cwl-*` before this executor is deployed, or every job fails to publish.
+
+A dataset is a **real folder** holding real subfolders and one symlink per **file** (`shutil.copytree` with `copy_function=os.symlink`). Never link a folder: the HySDS uploader (osaka) walks without following links, so it uploads linked files but skips linked folders without an error. HySDS finds a dataset as `<folder>/<folder name>.dataset.json` while walking the job folder with `followlinks`, and uploads what the links point to. A real folder keeps the metadata files of one key out of every other key's folder, lets two keys point at the same files, and is found exactly once. Entries of a Directory output are listed before any dataset folder exists, so a Directory output at the job folder root does not contain the datasets.
+
+If there is no cwltool summary and the CWL file gives no outputs, `stage_out.py` falls back to the `output` folder, published like a Directory output named `output`. `dps_wrapper.sh` always passes the summary, so this only happens when `stage_out.py` is run by hand.
 
 ```
 CWL with outputs:
-  collection1/ (Directory with catalog.json)
-  collection2/ (Directory with catalog.json)
+  collection1 (Directory with catalog.json)
+  report      (File)
+  tiles       (Directory[])
+  n_items     (int)
 
 Creates datasets:
-  collection1-2025-12-16T11:30:00.123456/
-  collection2-2025-12-16T11:30:00.123456/
+  cwl-collection1-20251216T113000123456/  catalog.json, ...  (collection1's contents)
+  cwl-report-20251216T113000123456/       report.pdf
+  cwl-tiles-20251216T113000123456/        tile_a/, tile_b/
+  cwl-_logs-20251216T113000123456/        _stdout.txt, _stderr.txt, _resource_usage.csv
 ```
 
-#### Single Dataset Structure
-Final outputs follow HySDS dataset conventions:
-- `<dataset_name>/` directory containing discovered outputs
+#### Dataset Files
+Inside each dataset folder:
 - `<dataset_name>.dataset.json` with HySDS configuration
-- `<dataset_name>.met.json` with job execution and STAC catalog metadata
-- Standard output/error logs copied to dataset directory
-- STAC catalog files preserved unchanged (if present)
+- `<dataset_name>.met.json` with job execution and, for a single STAC Directory, STAC catalog metadata
+- the entries described above, unchanged (a STAC catalog's files stay as they are)
 
 #### STAC Catalog Integration
 
@@ -191,18 +213,12 @@ When a CWL output Directory contains a STAC catalog (catalog.json), the system:
 ### Stage-Out and Dataset Creation Flow
 
 1. **stage_out.py** (`--json-output`):
-   - Discovers all CWL outputs
-   - For each Directory output, extracts STAC metadata (if present)
-   - Returns JSON with output list and metadata
+   - Discovers the outputs that hold files, each as `output_id`, `output_type` (`File`, `Directory`, `File[]`, `Directory[]`) and `paths`
+   - For each STAC catalog directory, makes asset hrefs relative to their item; for a single Directory output it also returns the STAC metadata
 
 2. **process_outputs.py**:
-   - Processes each output independently
-   - Creates timestamped dataset directory for each output
-   - Saves STAC metadata as reference file in dataset
+   - Takes one timestamp, then creates one dataset folder per output and one for the logs
    - Reads job metadata from `_job.json` and the output target from `_context.json`
-   - Creates `.dataset.json` and `.met.json` using hysds_metadata module directly
-
-3. **Result**:
-   - Multiple HySDS datasets (one per CWL output)
-   - Each dataset with appropriate HySDS metadata
-   - STAC catalogs preserved with complete item inventory in met.json
+   - Creates `.dataset.json` and `.met.json` for each dataset using the hysds_metadata module
+   - `--create-item-metadata` also writes a `.met.json` and `.dataset.json` per STAC item of a single Directory output. `dps_wrapper.sh` does not use it
+   - For a workflow step, writes `_workflow_outputs.json`
