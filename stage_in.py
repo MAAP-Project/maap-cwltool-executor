@@ -451,9 +451,98 @@ def download_stac_collection_assets_from_json(collection_json_data, output_dir="
         raise
 
 
+def _collect_catalog_items(catalog_json, base_url):
+    """
+    Follow the 'item' and 'child' links of a STAC Catalog, depth first, and return [(item_json, item_url)].
+
+    Each link is resolved against the URL of the document that holds it, and each linked document is read with
+    create_inputs.load_json_from_uri (s3://, http(s), local path, file://). A document may be an item, or a
+    catalog or collection to descend into. A document already read is skipped, so loops end.
+
+    Raises StageInError naming the link if one cannot be read or has an unexpected type, or if there are no items.
+    """
+    import create_inputs  # here, not at the top: create_inputs imports this module
+
+    items = []
+    seen = {base_url}
+
+    def walk(doc, doc_url):
+        for link in doc.get("links") or []:
+            if link.get("rel") not in ("item", "child") or not link.get("href"):
+                continue
+            try:
+                url = resolve_href(link["href"], doc_url)
+            except ValueError as e:
+                raise StageInError(f"Cannot resolve link '{link['href']}' in {doc_url}: {e}")
+            if url in seen:
+                continue
+            seen.add(url)
+            linked = create_inputs.load_json_from_uri(url)
+            if linked is None:
+                raise StageInError(f"Could not read the STAC document at link {url} (from {doc_url})")
+            kind = linked.get("type")
+            if kind == "Feature":
+                items.append((linked, url))
+            elif kind in ("Catalog", "Collection"):
+                walk(linked, url)
+            else:
+                raise StageInError(f"Link {url} is a '{kind}' document, not an Item, Catalog or Collection")
+
+    walk(catalog_json, base_url)
+    if not items:
+        raise StageInError(f"The catalog at {base_url} has no items (no 'item' links, here or under 'child' links)")
+    return items
+
+
+def download_stac_catalog_assets_from_json(catalog_json, output_dir="local_stac_catalog", base_url=None):
+    """
+    Stage in every item reachable from a STAC Catalog, and write a local catalog.json with the items in it.
+
+    Each item's relative asset hrefs are resolved against the URL that item was loaded from. Items are stored as
+    <output_dir>/<item id>/, so two different items with the same id raise StageInError (naming both URLs).
+
+    Args:
+        catalog_json (dict): The STAC Catalog document.
+        output_dir (str, optional): Directory for the assets and the local catalog.json.
+        base_url (str): URL or path the catalog was loaded from; its relative links are resolved against it.
+    """
+    try:
+        if not base_url:
+            raise StageInError("A catalog needs the URL or path it was loaded from, to resolve its links")
+        items = _collect_catalog_items(catalog_json, base_url)
+        by_id = {}
+        for item_json, url in items:
+            if item_json.get("id") in by_id:
+                raise StageInError(f"Items at {by_id[item_json.get('id')]} and {url} both have id "
+                                   f"'{item_json.get('id')}'; they would share one folder")
+            by_id[item_json.get("id")] = url
+
+        os.makedirs(output_dir, exist_ok=True)
+        catalog_path = os.path.join(output_dir, "catalog.json")
+        catalog = pystac.Catalog(id="local-downloaded-catalog",
+                                 description="A local catalog containing downloaded STAC item assets.",
+                                 catalog_type=pystac.CatalogType.SELF_CONTAINED,
+                                 href=catalog_path)
+        print(f"Processing Catalog with {len(items)} items")
+        failures = []
+        for item_json, url in items:
+            try:
+                _download_single_item(item_json, output_dir, catalog, base_url=url)
+            except StageInError as e:
+                failures.append(str(e))
+        if failures:
+            raise StageInError("\n".join(failures))
+        catalog.save()
+        print(f"\nLocal STAC catalog created at: {catalog_path}")
+
+    except Exception as e:
+        print(f"An error occurred: {e}")
+        raise
+
+
 def download_stac_assets_from_json(json_data, output_dir="local_stac_catalog", base_url=None):
     """
-    Detects the type of GeoJSON input (Feature or FeatureCollection) and
+    Detects the type of GeoJSON input (Feature, FeatureCollection, Catalog or Collection) and
     downloads assets accordingly.
 
     Args:
@@ -473,6 +562,8 @@ def download_stac_assets_from_json(json_data, output_dir="local_stac_catalog", b
         download_stac_collection_assets_from_json(json_data, output_dir, base_url=base_url)
     elif geojson_type == "Feature":
         download_stac_item_assets_from_json(json_data, output_dir, base_url=base_url)
+    elif geojson_type in ("Catalog", "Collection"):
+        download_stac_catalog_assets_from_json(json_data, output_dir, base_url=base_url)
     else:
         raise ValueError(f"Unsupported GeoJSON type: {geojson_type}")
 
