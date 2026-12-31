@@ -84,7 +84,8 @@ def dataset_entries(output_info):
     if output_info.get('output_type') == 'Directory':
         entries = [(name, os.path.join(paths[0], name)) for name in sorted(os.listdir(paths[0]))]
     else:
-        entries = [(os.path.basename(p), p) for p in paths]
+        # dict.fromkeys: list elements may share a secondary file
+        entries = [(os.path.basename(p), p) for p in dict.fromkeys(paths)]
     seen = {}
     for name, path in entries:
         if name in seen:

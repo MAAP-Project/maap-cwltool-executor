@@ -356,6 +356,9 @@ def parse_cwl_summary(summary_file_path: str) -> Dict[str, Dict[str, Any]]:
         Dict mapping the IDs of outputs that hold files to their local paths and CWL class
         ('File', 'Directory', 'File[]' or 'Directory[]'):
         {output_id: {'paths': [str], 'type': str}}
+
+    Raises:
+        FileNotFoundError: an output's file or folder is missing (the job fails, nothing is left out silently)
     """
     LOGGER.info(f"Parsing cwltool summary: {summary_file_path}")
 
@@ -375,13 +378,10 @@ def parse_cwl_summary(summary_file_path: str) -> Dict[str, Dict[str, Any]]:
         paths = []
         for ref in refs:
             paths.extend(_ref_path(r) for r in [ref] + ref.get('secondaryFiles', []))
-        if not all(paths):
-            LOGGER.warning(f"No path found for output '{output_id}', skipping")
-            continue
-        missing = [p for p in paths if not os.path.exists(p)]
+        missing = [p for p in paths if not p or not os.path.exists(p)]
         if missing:
-            LOGGER.warning(f"Output path does not exist: {missing[0]}")
-            continue
+            raise FileNotFoundError(f"output '{output_id}': cwltool reported a file or folder that does not exist: "
+                                    f"{missing[0]}")
 
         output_class = refs[0]['class'] + ('[]' if isinstance(output_data, list) else '')
         LOGGER.info(f"  {output_id}: {paths} ({output_class})")

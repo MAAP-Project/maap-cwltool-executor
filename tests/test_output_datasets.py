@@ -109,6 +109,11 @@ class TestContents:
         ds = publish(job, {"a": f(job / "a.bam", job / "a.bam.bai")})["a"]
         assert contents(ds) == ["a.bam", "a.bam.bai"]
 
+    def test_list_elements_sharing_a_secondary_file(self, job):
+        make(job, "a.tif", "b.tif", "both.aux")
+        ds = publish(job, {"t": [f(job / "a.tif", job / "both.aux"), f(job / "b.tif", job / "both.aux")]})["t"]
+        assert contents(ds) == ["a.tif", "b.tif", "both.aux"]
+
     def test_file_list_is_one_entry_per_element(self, job):
         make(job, "x/a.txt", "y/b.txt")
         ds = publish(job, {"fs": [f(job / "x/a.txt"), f(job / "y/b.txt")]})["fs"]
@@ -213,6 +218,14 @@ class TestFailures:
         with pytest.raises(process_outputs.DatasetError, match="gone.txt"):
             process_outputs.process_outputs("so.json")
 
+    @pytest.mark.parametrize("value", [
+        ref("File", "/nowhere/a.txt"), ref("Directory", "/nowhere/d"), [ref("File", "/nowhere/a.txt")], {"class": "File"},
+    ])
+    def test_output_that_does_not_exist_fails_instead_of_being_skipped(self, job, value):
+        with pytest.raises(FileNotFoundError, match="output 'gone'"):
+            publish(job, {"gone": value})
+        assert not datasets(job)
+
     def test_missing_output_target_still_fails(self, job, monkeypatch):
         monkeypatch.delenv("DEFAULT_OUTPUT_BUCKET")
         with pytest.raises(Exception):
@@ -289,7 +302,7 @@ class TestStageOutSummary:
         make(job, "out/catalog.json", "a.txt", "a.idx", "b.txt", "s1/catalog.json")
         summary = {"res": d(job / "out"), "a": f(job / "a.txt", job / "a.idx"),
                    "fs": [f(job / "a.txt"), f(job / "b.txt")], "ds": [d(job / "s1")],
-                   "n": 1, "none": [], "opt": None, "gone": f(job / "missing.txt")}
+                   "n": 1, "none": [], "opt": None}
         (job / "cwl_summary.json").write_text(json.dumps(summary))
         out = stage_out.parse_cwl_summary("cwl_summary.json")
         assert {k: v["type"] for k, v in out.items()} == {"res": "Directory", "a": "File", "fs": "File[]",
