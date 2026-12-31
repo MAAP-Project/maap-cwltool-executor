@@ -22,6 +22,7 @@ The system follows a job execution pipeline:
 - **create_inputs.py**: Parses CWL files to understand required inputs, maps HySDS job parameters to CWL format, handles STAC item localization for Directory inputs
 - **stage_in.py**: Downloads STAC item assets using maap-py library, creates local STAC catalogs with relative paths
   - Relative asset hrefs (as `stage_out.py` writes them) are resolved against the URL or path the STAC JSON was loaded from (`base_url`; `create_inputs.py` passes the item URL, `main()` the file path) before any routing. `s3://` uses `posixpath`, because `urllib.parse.urljoin` leaves a relative href alone for `s3`. A relative href with no base fails with `StageInError` naming the asset. In a FeatureCollection a feature's own absolute `self` link is its base, else the collection's URL.
+  - A `Directory` input URL may be a STAC Item, FeatureCollection or Catalog (a Collection document is handled like a Catalog). For a Catalog, `item` and `child` links are followed (depth first, through child catalogs and collections; other links ignored), each resolved against the document that holds it and read with `create_inputs.load_json_from_uri` (`s3://`, `http(s)`, local path, `file://`). Each item's relative asset hrefs resolve against that item's own URL. Output is a folder with a top-level `catalog.json` and `<item id>/` per item. A document already read is skipped (loops end); an unreadable link (named), a catalog without items, or two different items with the same id fails with `StageInError`.
 - **dps_wrapper.sh**: Main execution script that sets up MAAP environment, downloads CWL files from S3, executes cwltool with proper parameters
 - **container_stats.py**: Runs in the background during cwltool and records container resource use (see Container Resource Use)
 - **stage_out.py**: Discovers actual output paths from CWL output definitions using glob patterns, validates and extracts metadata from STAC catalogs
@@ -50,7 +51,7 @@ docker build -t maap-cwltool-executor -f docker/Dockerfile .
 python create_inputs.py <cwl_file_path>
 
 # Test STAC asset staging
-python stage_in.py --stac-item-filepath <stac_item.json> --output-dir <output_dir>
+python stage_in.py --stac-item-filepath <stac_item_or_catalog.json> --output-dir <output_dir>
 
 # Test output stage-out (discovers CWL-defined outputs)
 python stage_out.py <cwl_file_path>
@@ -89,7 +90,7 @@ Failures are loud: unreadable `_job.json` or `_context.json`, missing username, 
 ## CWL Input Types
 
 The system handles three CWL input types:
-- **Directory**: Treated as STAC items, assets are downloaded and localized
+- **Directory**: URL of a STAC Item, FeatureCollection or Catalog (a job's `catalog.json` output); assets are downloaded and localized
 - **File**: Files are referenced by basename, expected to be pre-staged
 - **Primitive types**: Passed through as string values
 
