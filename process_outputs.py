@@ -2,14 +2,13 @@
 """
 Process CWL outputs and create HySDS datasets
 
-This script reads the output from stage_out.py and creates separate HySDS datasets
-for each CWL output, handling both STAC and non-STAC outputs.
+This script reads the output from stage_out.py and creates one HySDS dataset per CWL output key
+that holds files (cwl-<key>-<timestamp>), plus one for the logs (cwl-_logs-<timestamp>).
 """
 
 import sys
 import json
 import os
-import shutil
 import argparse
 from datetime import datetime, timezone
 import hysds_metadata
@@ -66,9 +65,62 @@ def create_per_item_metadata(dataset_dir, stac_metadata, job_info, creation_time
         print(f"  Created per-item metadata: {item_id}")
 
 
+class DatasetError(RuntimeError):
+    """A dataset cannot be created; the job fails."""
+
+
+LOG_FILES = ['_stdout.txt', '_stderr.txt', '_resource_usage.csv']
+LOGS_KEY = '_logs'
+
+
+def dataset_entries(output_info):
+    """The (name, local path) pairs a CWL output puts in its dataset.
+
+    A Directory output is its contents, so its catalog.json stays at the top. Every other output
+    (File with its secondaryFiles, File[], Directory[]) is one entry per path, under its own name.
+    """
+    key = output_info['output_id']
+    paths = output_info['paths']
+    if output_info.get('output_type') == 'Directory':
+        entries = [(name, os.path.join(paths[0], name)) for name in sorted(os.listdir(paths[0]))]
+    else:
+        entries = [(os.path.basename(p), p) for p in paths]
+    seen = {}
+    for name, path in entries:
+        if name in seen:
+            raise DatasetError(f"output '{key}': two entries are named '{name}' ({seen[name]} and {path}); "
+                               f"rename one, a dataset cannot hold both")
+        seen[name] = path
+    return entries
+
+
+def log_entries():
+    """The log files of the job (the ones that exist), as dataset entries."""
+    return [(name, os.path.abspath(name)) for name in LOG_FILES if os.path.exists(name)]
+
+
+def create_dataset(name, entries, stac_metadata, metadata_timestamp):
+    """Create the dataset folder ``name`` in the current (job) folder: a real folder holding one link per entry.
+
+    HySDS finds a dataset as ``<folder>/<folder name>.dataset.json`` and uploads what the links point to. Being
+    a real folder, the folder takes its own metadata files and never leaks them into an output, and several
+    datasets can cover the same files.
+    """
+    dataset_dir = os.path.abspath(name)
+    os.makedirs(dataset_dir, exist_ok=True)
+    for entry_name, path in entries:
+        if not os.path.exists(path):
+            raise DatasetError(f"dataset {name}: '{path}' does not exist")
+        os.symlink(os.path.abspath(path), os.path.join(dataset_dir, entry_name))
+    print(f"\nDataset {name}: {len(entries)} entr{'y' if len(entries) == 1 else 'ies'}")
+    create_hysds_metadata(dataset_dir, stac_metadata, metadata_timestamp)
+    return dataset_dir
+
+
 def process_outputs(stage_out_result_file, create_item_metadata=False, cwl_summary=None):
     """
-    Process all CWL outputs from stage_out.py
+    Publish every CWL output key that holds files as its own dataset ``cwl-<key>-<timestamp>``, plus the logs
+    as ``cwl-_logs-<timestamp>``, all in the current (job) folder and sharing one timestamp.
 
     Args:
         stage_out_result_file: Path to JSON file from stage_out.py
@@ -76,7 +128,6 @@ def process_outputs(stage_out_result_file, create_item_metadata=False, cwl_summa
         cwl_summary: Path to the cwltool summary, used to write _workflow_outputs.json for a workflow step
     """
     try:
-        # Read stage_out result
         with open(stage_out_result_file) as f:
             stage_out_result = json.load(f)
     except Exception as e:
@@ -85,74 +136,31 @@ def process_outputs(stage_out_result_file, create_item_metadata=False, cwl_summa
 
     outputs = stage_out_result.get('outputs', [])
     primary_output = stage_out_result.get('primary_output')
+    if not outputs and primary_output:
+        # No cwltool summary (stage_out.py found the outputs from the CWL file): one directory, named by its folder
+        outputs = [{'output_id': os.path.basename(os.path.abspath(primary_output)),
+                    'output_type': 'Directory', 'paths': [primary_output]}]
 
-    # If no outputs discovered, fall back to single-output behavior
-    if not outputs or not primary_output:
-        print("No outputs discovered, using fallback behavior")
-        ok = process_single_output(primary_output, create_item_metadata)
-        write_workflow_outputs_if_wanted(cwl_summary, [])
-        return ok
+    # One timestamp for the whole job: compact for dataset names, ISO 8601 for metadata/ES
+    now = datetime.now(timezone.utc)
+    dir_timestamp = now.strftime('%Y%m%dT%H%M%S%f')
+    metadata_timestamp = now.strftime('%Y-%m-%dT%H:%M:%S.%fZ')
 
-    print(f"\nProcessing {len(outputs)} CWL output(s)")
+    # All entries are listed before any dataset folder exists, so an output at the job folder root never contains them
+    datasets = [(f"cwl-{o['output_id']}-{dir_timestamp}", dataset_entries(o), o.get('stac_metadata')) for o in outputs]
+    datasets.append((f"cwl-{LOGS_KEY}-{dir_timestamp}", log_entries(), None))
 
-    # Build a set of directories already being processed
-    output_dirs = {os.path.abspath(output['output_dir']) for output in outputs if output.get('is_directory')}
+    print(f"\nPublishing {len(datasets)} dataset(s)")
+    for name, entries, stac_metadata in datasets:
+        dataset_dir = create_dataset(name, entries, stac_metadata, metadata_timestamp)
+        if stac_metadata and create_item_metadata:
+            create_per_item_metadata(dataset_dir, stac_metadata, hysds_metadata.get_job_info(), metadata_timestamp)
 
-    # Process each output as a separate dataset
-    in_workflow = workflow_outputs.is_workflow_job()
-    created_datasets = []
-    dataset_dirs = []  # (dataset name, directory it covers), for _workflow_outputs.json
-    for output_info in outputs:
-        output_path = os.path.abspath(output_info.get('output_dir'))
-
-        # Handle File outputs
-        if not output_info.get('is_directory'):
-            parent_dir = os.path.dirname(output_path)
-
-            # In a workflow step, a file inside a Directory output is already in that output's dataset
-            if in_workflow and any(output_path.startswith(d + os.sep) for d in output_dirs):
-                continue
-
-            # If parent directory is not already being processed, create dataset for it
-            if parent_dir and parent_dir not in output_dirs:
-                print(f"File output detected, creating dataset for parent directory: {parent_dir}")
-                file_output_info = {
-                    'output_id': output_info.get('output_id'),
-                    'output_dir': parent_dir,
-                    'output_type': 'Directory',
-                    'is_directory': True
-                }
-                try:
-                    dataset_name = process_single_output_with_metadata(file_output_info, create_item_metadata)
-                    if dataset_name:
-                        created_datasets.append(dataset_name)
-                        dataset_dirs.append((dataset_name, parent_dir))
-                except Exception as e:
-                    print(f"Error processing parent directory for file output {output_info.get('output_id')}: {e}")
-            continue
-
-        # Process Directory outputs
-        try:
-            dataset_name = process_single_output_with_metadata(output_info, create_item_metadata)
-            if dataset_name:
-                created_datasets.append(dataset_name)
-                dataset_dirs.append((dataset_name, output_path))
-        except Exception as e:
-            print(f"Error processing output {output_info.get('output_id')}: {e}")
-            continue
-
-    if created_datasets:
-        print(f"\n=== Created {len(created_datasets)} Dataset(s) ===")
-        for dataset_name in created_datasets:
-            print(f"  - {dataset_name}")
-        write_workflow_outputs_if_wanted(cwl_summary, dataset_dirs)
-        return True
-    else:
-        print("No datasets created")
-        return False
+    write_workflow_outputs_if_wanted(cwl_summary, {o['output_id']: name for o, (name, _, _) in zip(outputs, datasets)})
+    return True
 
 
-def write_workflow_outputs_if_wanted(cwl_summary, dataset_dirs):
+def write_workflow_outputs_if_wanted(cwl_summary, dataset_names):
     """Write _workflow_outputs.json (see workflow_outputs.py) for a workflow step; raises WorkflowOutputsError.
 
     Never written for a job outside a workflow: writing it, or HySDS reading it, could fail a good job."""
@@ -160,135 +168,7 @@ def write_workflow_outputs_if_wanted(cwl_summary, dataset_dirs):
         return
     if not cwl_summary or not os.path.exists(cwl_summary):
         return
-    workflow_outputs.write_workflow_outputs(cwl_summary, dataset_dirs)
-
-
-def process_single_output(primary_output, create_item_metadata=False):
-    """
-    Fallback: process single output directory (backward compatibility)
-
-    Args:
-        primary_output: Path to output directory
-        create_item_metadata: Whether to create per-item metadata files (default: False)
-    """
-    if not primary_output or not os.path.exists(primary_output):
-        print("No output directory found")
-        return False
-
-    # Generate timestamps: compact for dir name, ISO 8601 for metadata/ES
-    now = datetime.now(timezone.utc)
-    dir_timestamp = now.strftime('%Y%m%dT%H%M%S%f')
-    metadata_timestamp = now.strftime('%Y-%m-%dT%H:%M:%S.%fZ')
-
-    # Generate unique dataset name with compact timestamp
-    base_name = os.path.basename(primary_output)
-    dataset_name = f"{base_name}-{dir_timestamp}"
-
-    # Create symlink to timestamped dataset directory
-    parent_dir = os.path.dirname(os.path.abspath(primary_output))
-    new_dataset_dir = os.path.join(parent_dir, dataset_name)
-    original_output_dir = os.path.abspath(primary_output)
-
-    try:
-        os.symlink(original_output_dir, new_dataset_dir)
-        primary_output = new_dataset_dir
-        print(f"Processing output directory: {primary_output}")
-        print(f"  (symlink to: {original_output_dir})")
-    except Exception as e:
-        print(f"Error creating symlink: {e}")
-        return False
-
-    print(f"  Created: {metadata_timestamp}")
-
-    # Copy logs
-    copy_logs(primary_output)
-
-    # Create HySDS metadata (without STAC)
-    create_hysds_metadata(primary_output, None, metadata_timestamp)
-
-    return True
-
-
-def process_single_output_with_metadata(output_info, create_item_metadata=False):
-    """
-    Process a single CWL output with optional STAC metadata
-
-    Args:
-        output_info: Dictionary with output_id, output_dir, and optional stac_metadata
-        create_item_metadata: Whether to create per-item metadata files (default: False)
-
-    Returns:
-        Dataset name if successful, None otherwise
-    """
-    output_id = output_info.get('output_id')
-    output_dir = output_info.get('output_dir')
-    stac_metadata = output_info.get('stac_metadata')
-
-    if not output_dir or not os.path.exists(output_dir):
-        print(f"Output directory not found: {output_dir}")
-        return None
-
-    # Generate timestamps: compact for dir name, ISO 8601 for metadata/ES
-    now = datetime.now(timezone.utc)
-    dir_timestamp = now.strftime('%Y%m%dT%H%M%S%f')
-    metadata_timestamp = now.strftime('%Y-%m-%dT%H:%M:%S.%fZ')
-
-    # Generate unique dataset name using CWL output ID + compact timestamp
-    base_name = output_id or os.path.basename(output_dir)
-    dataset_name = f"{base_name}-{dir_timestamp}"
-
-    # Create symlink to timestamped dataset directory
-    parent_dir = os.path.dirname(os.path.abspath(output_dir))
-    new_dataset_dir = os.path.join(parent_dir, dataset_name)
-    original_output_dir = os.path.abspath(output_dir)
-
-    try:
-        os.symlink(original_output_dir, new_dataset_dir)
-        output_dir = new_dataset_dir
-        print(f"  Created symlink: {dataset_name}")
-        print(f"  → {original_output_dir}")
-    except Exception as e:
-        print(f"  Error creating symlink: {e}")
-        return None
-
-    print(f"\nProcessing output: {output_id}")
-    print(f"  Directory: {output_dir}")
-    print(f"  Created: {metadata_timestamp}")
-
-    if stac_metadata:
-        print(f"  STAC Catalog: {stac_metadata.get('catalog_id')}")
-        print(f"  Items: {stac_metadata.get('item_count', 0)}")
-
-    # Copy logs to output directory
-    copy_logs(output_dir)
-
-    # Create HySDS metadata (per-output) with ISO timestamp for ES compatibility
-    create_hysds_metadata(output_dir, stac_metadata, metadata_timestamp)
-
-    # Create per-item metadata if STAC and flag is enabled
-    if stac_metadata and create_item_metadata:
-        job_info = hysds_metadata.get_job_info()
-        create_per_item_metadata(output_dir, stac_metadata, job_info, metadata_timestamp)
-
-    return dataset_name
-
-
-def copy_logs(output_dir):
-    """
-    Copy standard output/error logs and the resource use timeline to output directory
-
-    Args:
-        output_dir: Path to output directory
-    """
-    try:
-        log_files = ['_stdout.txt', '_stderr.txt', '_resource_usage.csv']
-        for log_file in log_files:
-            if os.path.exists(log_file):
-                dest_path = os.path.join(output_dir, log_file)
-                shutil.copy2(log_file, dest_path)
-                print(f"  Copied: {log_file}")
-    except Exception as e:
-        print(f"  Warning: Could not copy logs: {e}")
+    workflow_outputs.write_workflow_outputs(cwl_summary, dataset_names)
 
 
 def create_hysds_metadata(dataset_dir, stac_metadata, creation_timestamp=None):
@@ -337,7 +217,7 @@ if __name__ == '__main__':
     try:
         success = process_outputs(args.stage_out_result_file, args.create_item_metadata,
                                   cwl_summary=args.cwl_summary)
-    except (hysds_metadata.OutputTargetError, workflow_outputs.WorkflowOutputsError) as e:
+    except (hysds_metadata.OutputTargetError, workflow_outputs.WorkflowOutputsError, DatasetError) as e:
         print(f"FATAL: {e}", file=sys.stderr)
         sys.exit(1)
     sys.exit(0 if success else 1)

@@ -172,7 +172,6 @@ class TestStageOut(unittest.TestCase):
                 # Verify the results
                 self.assertIsNotNone(result)
                 self.assertIn('outputs', result)
-                self.assertIn('primary_output', result)
 
                 # Should have two outputs
                 self.assertEqual(len(result['outputs']), 2)
@@ -189,7 +188,7 @@ class TestStageOut(unittest.TestCase):
                 # Verify STAC catalog output
                 self.assertIsNotNone(stac_output, "STAC catalog output should be found")
                 self.assertEqual(stac_output['output_type'], 'Directory')
-                self.assertTrue(stac_output['is_directory'])
+                self.assertEqual(stac_output['paths'], ['stac_results'])
                 self.assertIn('stac_metadata', stac_output, "STAC metadata should be extracted")
 
                 # Verify STAC metadata details
@@ -218,11 +217,8 @@ class TestStageOut(unittest.TestCase):
                 # Verify file output
                 self.assertIsNotNone(file_output, "File output should be found")
                 self.assertEqual(file_output['output_type'], 'File')
-                self.assertFalse(file_output['is_directory'])
-                self.assertEqual(file_output['output_dir'], os.path.basename(simple_output_file))
-
-                # Verify primary output is set
-                self.assertIsNotNone(result['primary_output'])
+                self.assertEqual(file_output['paths'], [os.path.basename(simple_output_file)])
+                self.assertNotIn('stac_metadata', file_output)
 
             finally:
                 # Restore original working directory

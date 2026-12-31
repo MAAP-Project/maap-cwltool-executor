@@ -322,10 +322,8 @@ def resolve_output_paths(cwl_outputs: List[CommandOutputParameter]) -> Dict[str,
             LOGGER.info(f"  Found: {resolved_path}")
 
             output_paths[output_id] = {
-                'path': resolved_path,
-                'type': output_type,
-                'glob': glob_pattern,
-                'is_directory': os.path.isdir(resolved_path)
+                'paths': [resolved_path],
+                'type': 'Directory' if os.path.isdir(resolved_path) else 'File'
             }
         else:
             LOGGER.warning(f"  No files found matching pattern '{glob_pattern}'")
@@ -333,20 +331,20 @@ def resolve_output_paths(cwl_outputs: List[CommandOutputParameter]) -> Dict[str,
     return output_paths
 
 
-def _collect_files_from_listing(listing: list) -> Dict[str, str]:
-    """Recursively build {basename: absolute_path} from a cwltool listing."""
-    file_map = {}
-    for entry in listing or []:
-        if entry.get('class') == 'File' and entry.get('path'):
-            file_map[entry['basename']] = entry['path']
-        elif entry.get('class') == 'Directory':
-            file_map.update(_collect_files_from_listing(entry.get('listing', [])))
-    return file_map
+def _files_under(directory: str) -> Dict[str, str]:
+    """{basename: path} of every file below a directory, to find the files its STAC assets point to."""
+    return {name: os.path.join(root, name) for root, _, names in os.walk(directory) for name in names}
 
 
-def parse_cwl_summary(summary_file_path: str) -> tuple:
+def _ref_path(ref: Dict[str, Any]) -> Optional[str]:
+    """The local path of a cwltool File or Directory object (its 'path', else its file:// 'location')."""
+    location = ref.get('location', '')
+    return ref.get('path') or (location[len('file://'):] if location.startswith('file://') else None)
+
+
+def parse_cwl_summary(summary_file_path: str) -> Dict[str, Dict[str, Any]]:
     """
-    Parse cwltool --write-summary JSON output to extract output paths and a file map.
+    Parse cwltool --write-summary JSON output to extract the outputs that hold files.
 
     Replaces the need for parse_cwl_outputs() + resolve_output_paths() when
     the cwltool summary is available.
@@ -355,11 +353,9 @@ def parse_cwl_summary(summary_file_path: str) -> tuple:
         summary_file_path: Path to the cwltool summary JSON file
 
     Returns:
-        Tuple of (output_paths, file_map):
-        - output_paths: Dict mapping output IDs to their resolved paths and metadata:
-          {output_id: {'path': str, 'type': str, 'is_directory': bool}}
-        - file_map: Dict mapping basename to absolute path for all files in listing:
-          {basename: absolute_path}
+        Dict mapping the IDs of outputs that hold files to their local paths and CWL class
+        ('File', 'Directory', 'File[]' or 'Directory[]'):
+        {output_id: {'paths': [str], 'type': str}}
     """
     LOGGER.info(f"Parsing cwltool summary: {summary_file_path}")
 
@@ -369,50 +365,30 @@ def parse_cwl_summary(summary_file_path: str) -> tuple:
     output_paths = {}
 
     for output_id, output_data in summary.items():
-        if not isinstance(output_data, dict):
-            # strings, numbers, booleans, lists and nulls are not files: they are only workflow outputs
-            LOGGER.info(f"  {output_id}: not a single File/Directory, no dataset (see workflow_outputs.py)")
+        refs = output_data if isinstance(output_data, list) else [output_data]
+        if not refs or not all(isinstance(r, dict) and r.get('class') in ('File', 'Directory') for r in refs):
+            # strings, numbers, booleans, nulls and empty lists hold no files: no dataset
+            LOGGER.info(f"  {output_id}: holds no files, no dataset")
             continue
-        output_class = output_data.get('class', 'File')
-        output_path = output_data.get('path')
 
-        if not output_path:
-            # Fall back to extracting path from location URI
-            location = output_data.get('location', '')
-            if location.startswith('file://'):
-                output_path = location[len('file://'):]
-
-        if not output_path:
+        # a File's secondaryFiles go in the same dataset
+        paths = []
+        for ref in refs:
+            paths.extend(_ref_path(r) for r in [ref] + ref.get('secondaryFiles', []))
+        if not all(paths):
             LOGGER.warning(f"No path found for output '{output_id}', skipping")
             continue
-
-        if not os.path.exists(output_path):
-            LOGGER.warning(f"Output path does not exist: {output_path}")
+        missing = [p for p in paths if not os.path.exists(p)]
+        if missing:
+            LOGGER.warning(f"Output path does not exist: {missing[0]}")
             continue
 
-        is_directory = output_class == 'Directory'
-
-        LOGGER.info(f"  {output_id}: {output_path} ({output_class})")
-        output_paths[output_id] = {
-            'path': output_path,
-            'type': output_class,
-            'is_directory': is_directory
-        }
-
-    # Build file map from all listings (recursively)
-    file_map = {}
-    for output_data in summary.values():
-        # a File[] output is a list of File objects
-        for entry in output_data if isinstance(output_data, list) else [output_data]:
-            if not isinstance(entry, dict):
-                continue
-            if entry.get('class') == 'File' and entry.get('path'):
-                file_map[entry['basename']] = entry['path']
-            file_map.update(_collect_files_from_listing(entry.get('listing', [])))
+        output_class = refs[0]['class'] + ('[]' if isinstance(output_data, list) else '')
+        LOGGER.info(f"  {output_id}: {paths} ({output_class})")
+        output_paths[output_id] = {'paths': paths, 'type': output_class}
 
     LOGGER.info(f"Parsed {len(output_paths)} output(s) from cwltool summary")
-    LOGGER.info(f"Built file map with {len(file_map)} files from cwltool summary")
-    return output_paths, file_map
+    return output_paths
 
 
 def is_stac_catalog(directory_path: str) -> bool:
@@ -502,99 +478,54 @@ def stage_out_outputs(cwl_file_path: str, base_output_dir: str = "output", summa
 
     Args:
         cwl_file_path: Path to the CWL file
-        base_output_dir: Base output directory name (fallback)
+        base_output_dir: Base output directory name (fallback, only when there is no cwltool summary)
         summary_file: Path to cwltool --write-summary JSON (optional, preferred over CWL parsing)
 
     Returns:
         Dictionary with:
-        - 'outputs': List of output info dicts (each with output_id, output_dir, stac_metadata if applicable)
-        - 'primary_output': The first output directory (for backward compatibility)
+        - 'outputs': one dict per output that holds files: output_id, output_type ('File', 'Directory',
+          'File[]' or 'Directory[]'), paths, and stac_metadata for a Directory that is a STAC catalog
+        - 'primary_output': only with no summary and no discovered outputs: the base output directory (or None)
     """
     LOGGER.info("=== Stage Out Process ===")
     LOGGER.info(f"CWL file: {cwl_file_path}")
-    LOGGER.info(f"Fallback output dir: {base_output_dir}")
-
-    outputs_list = []
-    file_map = {}  # Initialize empty file_map for fallback paths
 
     # Use cwltool summary if available, otherwise fall back to CWL parsing
     if summary_file and os.path.exists(summary_file):
         LOGGER.info(f"Using cwltool summary: {summary_file}")
-        output_paths, file_map = parse_cwl_summary(summary_file)
+        output_paths = parse_cwl_summary(summary_file)
     else:
         if summary_file:
             LOGGER.warning(f"Summary file not found: {summary_file}, falling back to CWL parsing")
+        output_paths = resolve_output_paths(parse_cwl_outputs(cwl_file_path))
+        if not output_paths:
+            LOGGER.warning("No output files found, falling back to default behavior")
+            return {'outputs': [], 'primary_output': base_output_dir if os.path.exists(base_output_dir) else None}
 
-        # Parse CWL outputs
-        cwl_outputs = parse_cwl_outputs(cwl_file_path)
-
-        if not cwl_outputs:
-            LOGGER.warning("No CWL outputs found, falling back to default behavior")
-            if os.path.exists(base_output_dir):
-                return {
-                    'outputs': [],
-                    'primary_output': base_output_dir
-                }
-            return {
-                'outputs': [],
-                'primary_output': None
-            }
-
-        # Resolve actual output paths
-        output_paths = resolve_output_paths(cwl_outputs)
-        # file_map stays empty dict for fallback path
-
-    if not output_paths:
-        LOGGER.warning("No output files found, falling back to default behavior")
-        if os.path.exists(base_output_dir):
-            return {
-                'outputs': [],
-                'primary_output': base_output_dir
-            }
-        return {
-            'outputs': [],
-            'primary_output': None
-        }
-
-    # Process each output
     LOGGER.info("=== Stage Out Summary ===")
     LOGGER.info(f"Total outputs discovered: {len(output_paths)}")
 
+    outputs_list = []
     for output_id, output_info in output_paths.items():
-        output_dir = output_info['path']
-        is_directory = output_info['is_directory']
-
-        LOGGER.info(f"  {output_id}: {output_dir} ({output_info['type']})")
         output_dict = {
             'output_id': output_id,
-            'output_dir': output_dir,
             'output_type': output_info['type'],
-            'is_directory': is_directory
+            'paths': output_info['paths']
         }
-        # Extract STAC metadata if this is a directory that's a STAC catalog
-        if is_directory:
-            stac_metadata = extract_stac_metadata(output_dir, file_map=file_map)
-            if stac_metadata:
+        # A STAC catalog directory: read its items and make their asset hrefs relative to the item. Only a
+        # single Directory output carries the STAC metadata on to its dataset; for Directory[] the hrefs
+        # are all that is needed.
+        for path in output_info['paths']:
+            if not os.path.isdir(path):
+                continue
+            stac_metadata = extract_stac_metadata(path, file_map=_files_under(path))
+            if stac_metadata and output_info['type'] == 'Directory':
                 output_dict['stac_metadata'] = stac_metadata
                 LOGGER.info(f"    STAC: {stac_metadata['stac_object_type']} - {stac_metadata['description']}")
                 LOGGER.info(f"    Items: {stac_metadata['item_count']}")
-
         outputs_list.append(output_dict)
 
-    # Get the primary output (first one)
-    first_output = next(iter(output_paths.values()))
-    primary_output_path = first_output['path']
-
-    # If it's a file, return its directory
-    if not first_output['is_directory']:
-        primary_output_path = os.path.dirname(primary_output_path)
-
-    LOGGER.info(f"Primary output directory: {primary_output_path}")
-
-    return {
-        'outputs': outputs_list,
-        'primary_output': primary_output_path
-    }
+    return {'outputs': outputs_list}
 
 
 def main():
@@ -636,7 +567,10 @@ def main():
         print(json.dumps(result))
     else:
         # Human-readable output
-        if result['primary_output']:
+        if result['outputs']:
+            for output in result['outputs']:
+                print(f"{output['output_id']} ({output['output_type']}): {', '.join(output['paths'])}")
+        elif result.get('primary_output'):
             print(f"\nPrimary output directory: {result['primary_output']}")
         else:
             print("\nNo outputs found")

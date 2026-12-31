@@ -30,14 +30,17 @@ def d(path):
 
 @pytest.fixture
 def job(tmp_path, monkeypatch):
-    """A job folder holding one Directory output 'output' (dataset link output-<TS>) with an item inside."""
+    """A job folder holding one Directory output 'output' (with a catalog.json and two items), published as dataset
+    cwl-result-<TS>, and the datasets map {output id: dataset folder name}."""
     monkeypatch.chdir(tmp_path)
     (tmp_path / "output" / "col" / "b0001").mkdir(parents=True)
     (tmp_path / "output" / "col" / "b0002").mkdir()
+    (tmp_path / "output" / "catalog.json").write_text("{}")
+    (tmp_path / "output" / "col" / "catalog.json").write_text("{}")
     for n in ("b0001", "b0002"):
         (tmp_path / "output" / "col" / n / f"{n}.json").write_text("{}")
-    os.symlink(tmp_path / "output", tmp_path / f"output-{TS}")
-    return tmp_path, [(f"output-{TS}", str(tmp_path / "output"))]
+    return tmp_path, {"result": f"cwl-result-{TS}", "item": f"cwl-item-{TS}", "items": f"cwl-items-{TS}",
+                      "dirs": f"cwl-dirs-{TS}", "day": f"cwl-day-{TS}", "x": f"cwl-x-{TS}", "col": f"cwl-col-{TS}"}
 
 
 def build(summary, datasets):
@@ -65,38 +68,44 @@ class TestMapping:
     def test_booleans_are_value_b_not_value_d(self, value):
         assert build({"flag": value}, []) == [{"name": "flag", "value_b": value}]
 
-    def test_file(self, job):
+    def test_file_is_in_its_own_dataset(self, job):
         tmp, ds = job
         out = build({"day": f(tmp / "output/col/b0001/b0001.json")}, ds)
-        assert out == [{"name": "day", "class": "File", "value_s": f"output-{TS}/col/b0001/b0001.json"}]
+        assert out == [{"name": "day", "class": "File", "value_s": f"cwl-day-{TS}/b0001.json"}]
 
     def test_file_list_keeps_order(self, job):
         tmp, ds = job
         files = [f(tmp / "output/col/b0002/b0002.json"), f(tmp / "output/col/b0001/b0001.json")]
         out = build({"items": files}, ds)
         assert out == [{"name": "items", "class": "File",
-                        "value_s": [f"output-{TS}/col/b0002/b0002.json", f"output-{TS}/col/b0001/b0001.json"]}]
+                        "value_s": [f"cwl-items-{TS}/b0002.json", f"cwl-items-{TS}/b0001.json"]}]
 
-    def test_directory_is_the_dataset_link(self, job):
+    def test_directory_with_a_catalog_is_its_catalog(self, job):
         tmp, ds = job
         assert build({"result": d(tmp / "output")}, ds) == [
-            {"name": "result", "class": "Directory", "value_s": f"output-{TS}"}]
+            {"name": "result", "class": "Directory", "value_s": f"cwl-result-{TS}/catalog.json"}]
 
-    def test_directory_inside_a_dataset(self, job):
+    def test_directory_without_a_catalog_is_the_dataset_folder(self, job):
         tmp, ds = job
-        out = build({"col": d(tmp / "output/col")}, ds)
-        assert out[0]["value_s"] == f"output-{TS}/col"
+        assert build({"result": d(tmp / "output/col/b0001")}, ds)[0]["value_s"] == f"cwl-result-{TS}"
 
-    def test_directory_list(self, job):
+    def test_directory_list_decides_per_element_and_keeps_order(self, job):
         tmp, ds = job
-        out = build({"dirs": [d(tmp / "output/col/b0001"), d(tmp / "output/col/b0002")]}, ds)
+        dirs = [d(tmp / "output/col/b0002"), d(tmp / "output/col"), d(tmp / "output/col/b0001")]
+        out = build({"dirs": dirs}, ds)
         assert out == [{"name": "dirs", "class": "Directory",
-                        "value_s": [f"output-{TS}/col/b0001", f"output-{TS}/col/b0002"]}]
+                        "value_s": [f"cwl-dirs-{TS}/b0002", f"cwl-dirs-{TS}/col/catalog.json",
+                                    f"cwl-dirs-{TS}/b0001"]}]
 
     def test_location_only_object(self, job):
         tmp, ds = job
         ref = {"class": "File", "location": "file://" + str(tmp / "output/col/b0001/b0001.json")}
-        assert build({"x": ref}, ds)[0]["value_s"] == f"output-{TS}/col/b0001/b0001.json"
+        assert build({"day": ref}, ds)[0]["value_s"] == f"cwl-day-{TS}/b0001.json"
+
+    def test_key_that_holds_files_but_has_no_dataset_raises(self, job):
+        tmp, _ = job
+        with pytest.raises(wo.WorkflowOutputsError, match="not published as a dataset"):
+            build({"result": d(tmp / "output")}, {})
 
     def test_order_of_outputs_follows_the_summary(self):
         names = [o["name"] for o in build({"z": "1", "a": 2, "m": True}, [])]
@@ -118,42 +127,28 @@ class TestMapping:
         assert wo.build_workflow_outputs({}, []) == {"version": "1.0", "outputs": []}
 
 
-class TestLinkPathRule:
-    """Paths go through the timestamped dataset link, relative to the job folder."""
+class TestPathRule:
+    """Paths are relative to the job folder and start with the dataset folder of their own key."""
 
-    def test_path_never_uses_the_real_folder_name(self, job):
+    def test_overlapping_keys_each_use_their_own_dataset(self, job):
         tmp, ds = job
-        value = build({"i": f(tmp / "output/col/b0001/b0001.json")}, ds)[0]["value_s"]
-        assert value.startswith(f"output-{TS}/") and not value.startswith("output/")
+        out = build({"result": d(tmp / "output"), "col": d(tmp / "output/col"),
+                     "day": f(tmp / "output/col/b0001/b0001.json")}, ds)
+        assert [o["value_s"] for o in out] == [f"cwl-result-{TS}/catalog.json", f"cwl-col-{TS}/catalog.json",
+                                               f"cwl-day-{TS}/b0001.json"]
 
-    def test_path_is_relative_to_the_job_folder(self, job):
+    def test_paths_are_relative_and_inside_the_dataset(self, job):
         tmp, ds = job
-        value = build({"i": f(tmp / "output/col/b0001/b0001.json")}, ds)[0]["value_s"]
-        assert not os.path.isabs(value) and ".." not in value.split("/")
-
-    def test_job_dir_other_than_cwd(self, job, tmp_path_factory):
-        tmp, ds = job
-        out = wo.build_workflow_outputs({"i": f(tmp / "output/col/b0001/b0001.json")}, ds, job_dir=str(tmp))["outputs"]
-        assert out[0]["value_s"] == f"output-{TS}/col/b0001/b0001.json"
-
-    def test_path_outside_every_dataset_raises(self, job):
-        tmp, ds = job
-        (tmp / "stray.txt").write_text("x")
-        with pytest.raises(wo.WorkflowOutputsError, match="not inside a published dataset"):
-            build({"s": f(tmp / "stray.txt")}, ds)
-
-    def test_sibling_directory_with_same_prefix_is_not_inside(self, job):
-        tmp, ds = job
-        (tmp / "output-extra").mkdir()
-        (tmp / "output-extra" / "x.json").write_text("{}")
-        with pytest.raises(wo.WorkflowOutputsError):
-            build({"s": f(tmp / "output-extra/x.json")}, ds)
+        out = build({"result": d(tmp / "output"), "items": [f(tmp / "output/catalog.json")]}, ds)
+        for value in (out[0]["value_s"], out[1]["value_s"][0]):
+            assert not os.path.isabs(value) and ".." not in value.split("/")
+            assert re.match(r"^cwl-\w+-\d{8}T\d{12}/", value)
 
     def test_document_passes_the_hysds_parser(self, job):
         tmp, ds = job
         summary = {"n_items": 2, "status": "ok", "partial": False, "result": d(tmp / "output"),
                    "items": [f(tmp / "output/col/b0001/b0001.json"), f(tmp / "output/col/b0002/b0002.json")],
-                   "day_item": f(tmp / "output/col/b0001/b0001.json")}
+                   "day": f(tmp / "output/col/b0001/b0001.json")}
         doc = wo.build_workflow_outputs(summary, ds)
         parsed = check_like_hysds(doc)
         assert [p["name"] for p in parsed] == list(summary)
@@ -167,7 +162,7 @@ class TestWriteFile:
         assert path == os.path.join(".", "_workflow_outputs.json")
         assert json.load(open(tmp / "_workflow_outputs.json")) == {
             "version": "1.0",
-            "outputs": [{"name": "item", "class": "File", "value_s": f"output-{TS}/col/b0001/b0001.json"}]}
+            "outputs": [{"name": "item", "class": "File", "value_s": f"cwl-item-{TS}/b0001.json"}]}
 
     def test_cwl_without_outputs(self, job):
         tmp, ds = job
@@ -184,102 +179,51 @@ class TestWriteFile:
         assert wo.is_workflow_job() is True
 
 
-class TestSummaryParsing:
-    """stage_out.parse_cwl_summary used to assume every output is one File or Directory object."""
-
-    def test_non_object_outputs_are_skipped(self, job):
-        tmp, _ = job
-        summary = {"result": d(tmp / "output"), "n": 3, "s": "x", "b": True, "none": None,
-                   "items": [f(tmp / "output/col/b0001/b0001.json")]}
-        (tmp / "cwl_summary.json").write_text(json.dumps(summary))
-        paths, file_map = stage_out.parse_cwl_summary(str(tmp / "cwl_summary.json"))
-        assert list(paths) == ["result"]
-        assert file_map["b0001.json"].endswith("b0001/b0001.json")
-
-
 class TestProcessOutputs:
-    """process_outputs.py writes the file after the datasets exist."""
+    """process_outputs.py writes the file after the datasets exist (the datasets themselves: test_process_outputs.py)."""
 
     @pytest.fixture(autouse=True)
     def target(self, monkeypatch):
         monkeypatch.setenv("DEFAULT_OUTPUT_BUCKET", "maap-ops-workspace")
 
-    def run(self, tmp, summary, outputs, workflow=True):
+    def run(self, tmp, summary, workflow=True):
         (tmp / "_job.json").write_text(json.dumps({**JOB, **({"workflow": {"run_id": "r"}} if workflow else {})}))
         (tmp / "_context.json").write_text(json.dumps({"job_specification": {"params": []}}))
         (tmp / "cwl_summary.json").write_text(json.dumps(summary))
-        (tmp / "so.json").write_text(json.dumps({"outputs": outputs, "primary_output": outputs[0]["output_dir"]}))
+        (tmp / "so.json").write_text(json.dumps(stage_out.stage_out_outputs("x.cwl", summary_file="cwl_summary.json")))
         return process_outputs.process_outputs("so.json", cwl_summary="cwl_summary.json")
 
-    def test_directory_and_nested_files(self, job):
+    def test_every_key_refers_to_its_own_dataset(self, job):
         tmp, _ = job
         item = tmp / "output/col/b0001/b0001.json"
         summary = {"result": d(tmp / "output"), "items": [f(item)], "n": 1}
-        outs = [{"output_id": "result", "output_dir": str(tmp / "output"), "output_type": "Directory",
-                 "is_directory": True},
-                {"output_id": "items", "output_dir": str(item), "output_type": "File", "is_directory": False}]
-        assert self.run(tmp, summary, outs)
-        datasets = [p.name for p in tmp.iterdir() if re.match(r"^(result|items)-\d{8}T\d{12}$", p.name)]
-        assert len(datasets) == 1 and datasets[0].startswith("result-")  # the nested file adds no dataset of its own
-        doc = json.load(open(tmp / "_workflow_outputs.json"))
-        by_name = {o["name"]: o for o in doc["outputs"]}
-        assert by_name["items"]["value_s"] == [f"{datasets[0]}/col/b0001/b0001.json"]
-        assert by_name["result"]["value_s"] == datasets[0]
+        assert self.run(tmp, summary)
+        names = {p.name.split("-")[1]: p.name for p in tmp.iterdir() if re.match(r"^cwl-.*-\d{8}T\d{12}$", p.name)}
+        assert sorted(names) == ["_logs", "items", "result"]
+        by_name = {o["name"]: o for o in json.load(open(tmp / "_workflow_outputs.json"))["outputs"]}
+        assert by_name["items"]["value_s"] == [f"{names['items']}/b0001.json"]
+        assert by_name["result"]["value_s"] == f"{names['result']}/catalog.json"
         assert by_name["n"] == {"name": "n", "value_d": 1}
-
-    def test_file_outside_a_directory_output_gets_its_parent_dataset(self, tmp_path, monkeypatch):
-        monkeypatch.chdir(tmp_path)
-        (tmp_path / "res").mkdir()
-        (tmp_path / "res" / "a.txt").write_text("a")
-        summary = {"a": f(tmp_path / "res/a.txt")}
-        outs = [{"output_id": "a", "output_dir": str(tmp_path / "res/a.txt"), "output_type": "File",
-                 "is_directory": False}]
-        assert self.run(tmp_path, summary, outs)
-        link = next(p.name for p in tmp_path.iterdir() if p.name.startswith("a-"))
-        assert json.load(open(tmp_path / "_workflow_outputs.json"))["outputs"] == [
-            {"name": "a", "class": "File", "value_s": f"{link}/a.txt"}]
+        assert (tmp / by_name["items"]["value_s"][0]).exists()  # the path resolves through the dataset folder
 
     def test_not_written_for_a_job_outside_a_workflow(self, job):
         tmp, _ = job
-        outs = [{"output_id": "result", "output_dir": str(tmp / "output"), "output_type": "Directory",
-                 "is_directory": True}]
-        assert self.run(tmp, {"result": d(tmp / "output")}, outs, workflow=False)
+        assert self.run(tmp, {"result": d(tmp / "output")}, workflow=False)
         assert not (tmp / "_workflow_outputs.json").exists()
-
-    def test_nested_file_keeps_its_own_dataset_outside_a_workflow(self, job):
-        tmp, _ = job
-        item = tmp / "output/col/b0001/b0001.json"
-        outs = [{"output_id": "result", "output_dir": str(tmp / "output"), "output_type": "Directory",
-                 "is_directory": True},
-                {"output_id": "item", "output_dir": str(item), "output_type": "File", "is_directory": False}]
-        assert self.run(tmp, {"result": d(tmp / "output"), "item": f(item)}, outs, workflow=False)
-        links = [p for p in tmp.rglob("*") if re.match(r"^(result|item)-\d{8}T\d{12}$", p.name)]
-        assert sorted(p.name.split("-")[0] for p in links) == ["item", "result"]
-
-    def test_unmappable_output_does_not_fail_a_job_outside_a_workflow(self, job):
-        tmp, _ = job
-        (tmp / "stray.txt").write_text("x")
-        outs = [{"output_id": "result", "output_dir": str(tmp / "output"), "output_type": "Directory",
-                 "is_directory": True}]
-        assert self.run(tmp, {"result": d(tmp / "output"), "s": f(tmp / "stray.txt")}, outs, workflow=False)
 
     def test_no_summary_means_no_file(self, job):
         tmp, _ = job
-        outs = [{"output_id": "result", "output_dir": str(tmp / "output"), "output_type": "Directory",
-                 "is_directory": True}]
         (tmp / "_job.json").write_text(json.dumps({**JOB, "workflow": {"run_id": "r"}}))
         (tmp / "_context.json").write_text(json.dumps({"job_specification": {"params": []}}))
-        (tmp / "so.json").write_text(json.dumps({"outputs": outs, "primary_output": str(tmp / "output")}))
+        (tmp / "so.json").write_text(json.dumps({"outputs": [], "primary_output": str(tmp / "output")}))
         assert process_outputs.process_outputs("so.json", cwl_summary="missing.json")
         assert not (tmp / "_workflow_outputs.json").exists()
 
-    def test_unmappable_output_fails_the_job(self, job):
-        tmp, _ = job
-        (tmp / "stray.txt").write_text("x")
-        outs = [{"output_id": "result", "output_dir": str(tmp / "output"), "output_type": "Directory",
-                 "is_directory": True}]
-        with pytest.raises(wo.WorkflowOutputsError):
-            self.run(tmp, {"result": d(tmp / "output"), "s": f(tmp / "stray.txt")}, outs)
+    def test_job_with_only_scalars_still_gets_its_file(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        assert self.run(tmp_path, {"n": 3, "s": "x", "opt": None, "none": []})
+        doc = json.load(open(tmp_path / "_workflow_outputs.json"))
+        assert [o["name"] for o in doc["outputs"]] == ["n", "s", "none"]
 
 
 def test_wrapper_passes_the_summary_to_process_outputs():
