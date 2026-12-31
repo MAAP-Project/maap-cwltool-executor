@@ -130,6 +130,19 @@ class TestContents:
         ds = publish(job, {"res": d(job / "out")})["res"]
         assert not ds.is_symlink() and (ds / "catalog.json").is_symlink()
 
+    def test_hysds_uploads_files_in_subfolders(self, job):
+        """osaka lists the files to upload with os.walk, which does not follow linked folders."""
+        make(job, "out/catalog.json", "out/col/item/item.json", "s1/catalog.json", "s1/i/i.json", "s2/catalog.json")
+        (job / "out/linked").symlink_to(job / "s1")  # a folder link made by the algorithm itself
+        found = publish(job, {"res": d(job / "out"), "ds": [d(job / "s1"), d(job / "s2")]})
+
+        def uploaded(ds):
+            return sorted(os.path.relpath(os.path.join(root, n), ds) for root, _, files in os.walk(ds)
+                          for n in files if not n.startswith("cwl-"))
+
+        assert uploaded(found["res"]) == ["catalog.json", "col/item/item.json", "linked/catalog.json", "linked/i/i.json"]
+        assert uploaded(found["ds"]) == ["s1/catalog.json", "s1/i/i.json", "s2/catalog.json"]
+
 
 class TestWhatIsPublished:
     def test_name_is_cwl_key_timestamp_at_the_job_folder_top(self, job):

@@ -10,6 +10,7 @@ import sys
 import json
 import os
 import argparse
+import shutil
 from datetime import datetime, timezone
 import hysds_metadata
 import workflow_outputs
@@ -101,10 +102,11 @@ def log_entries():
 
 
 def create_dataset(name, entries, stac_metadata, metadata_timestamp):
-    """Create the dataset folder ``name`` in the current (job) folder: a real folder holding one link per entry.
+    """Create the dataset folder ``name`` in the current (job) folder: real folders holding one link per file.
 
-    HySDS finds a dataset as ``<folder>/<folder name>.dataset.json`` and uploads what the links point to. Being
-    a real folder, the folder takes its own metadata files and never leaks them into an output, and several
+    HySDS finds a dataset as ``<folder>/<folder name>.dataset.json`` and uploads the files the links point to.
+    Its uploader (osaka) silently skips linked folders, so only files are links, at every level. Being a real
+    folder, the dataset takes its own metadata files and never leaks them into an output, and several
     datasets can cover the same files.
     """
     dataset_dir = os.path.abspath(name)
@@ -112,7 +114,11 @@ def create_dataset(name, entries, stac_metadata, metadata_timestamp):
     for entry_name, path in entries:
         if not os.path.exists(path):
             raise DatasetError(f"dataset {name}: '{path}' does not exist")
-        os.symlink(os.path.abspath(path), os.path.join(dataset_dir, entry_name))
+        source, target = os.path.abspath(path), os.path.join(dataset_dir, entry_name)
+        if os.path.isdir(source):
+            shutil.copytree(source, target, copy_function=os.symlink)  # real folders, one link per file
+        else:
+            os.symlink(source, target)
     print(f"\nDataset {name}: {len(entries)} entr{'y' if len(entries) == 1 else 'ies'}")
     create_hysds_metadata(dataset_dir, stac_metadata, metadata_timestamp)
     return dataset_dir
