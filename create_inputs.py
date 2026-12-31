@@ -100,6 +100,15 @@ HTTP_RETRIES = 4
 def load_json_from_uri(uri):
     parsed = urllib.parse.urlparse(uri)
 
+    if parsed.scheme in ("", "file"):  # local path or file:// URL
+        path = urllib.parse.unquote(parsed.path) if parsed.scheme == "file" else uri
+        try:
+            with open(path) as f:
+                return json.load(f)
+        except (OSError, ValueError) as e:
+            print(f"Failed to read {uri}: {e}")
+            return None
+
     if parsed.scheme == "s3":
         bucket = parsed.netloc
         key = parsed.path.lstrip("/")
@@ -223,7 +232,7 @@ def map_inputs_from_context(job_inputs: dict, cwl_inputs: [CommandInputParameter
             if stac_json is None:
                 raise RuntimeError(f"Could not load STAC JSON for input '{input_name}' from {stac_uri}")
             output_dir = str(pathlib.Path(input_name).resolve())
-            stage_in.download_stac_assets_from_json(stac_json, output_dir)
+            stage_in.download_stac_assets_from_json(stac_json, output_dir, base_url=stac_uri)
             workflow_inputs[input_name] = {"class": "Directory", "path": output_dir}
         elif base_type == "File":
             filepath = pathlib.Path(os.path.basename(job_inputs.get(input_name)))

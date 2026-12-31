@@ -13,6 +13,7 @@ import shutil
 import argparse
 from datetime import datetime, timezone
 import hysds_metadata
+import workflow_outputs
 
 
 def create_per_item_metadata(dataset_dir, stac_metadata, job_info, creation_timestamp):
@@ -65,13 +66,14 @@ def create_per_item_metadata(dataset_dir, stac_metadata, job_info, creation_time
         print(f"  Created per-item metadata: {item_id}")
 
 
-def process_outputs(stage_out_result_file, create_item_metadata=False):
+def process_outputs(stage_out_result_file, create_item_metadata=False, cwl_summary=None):
     """
     Process all CWL outputs from stage_out.py
 
     Args:
         stage_out_result_file: Path to JSON file from stage_out.py
         create_item_metadata: Whether to create per-item metadata files (default: False)
+        cwl_summary: Path to the cwltool summary, used to write _workflow_outputs.json for a workflow step
     """
     try:
         # Read stage_out result
@@ -87,7 +89,9 @@ def process_outputs(stage_out_result_file, create_item_metadata=False):
     # If no outputs discovered, fall back to single-output behavior
     if not outputs or not primary_output:
         print("No outputs discovered, using fallback behavior")
-        return process_single_output(primary_output, create_item_metadata)
+        ok = process_single_output(primary_output, create_item_metadata)
+        write_workflow_outputs_if_wanted(cwl_summary, [])
+        return ok
 
     print(f"\nProcessing {len(outputs)} CWL output(s)")
 
@@ -95,13 +99,19 @@ def process_outputs(stage_out_result_file, create_item_metadata=False):
     output_dirs = {os.path.abspath(output['output_dir']) for output in outputs if output.get('is_directory')}
 
     # Process each output as a separate dataset
+    in_workflow = workflow_outputs.is_workflow_job()
     created_datasets = []
+    dataset_dirs = []  # (dataset name, directory it covers), for _workflow_outputs.json
     for output_info in outputs:
         output_path = os.path.abspath(output_info.get('output_dir'))
 
         # Handle File outputs
         if not output_info.get('is_directory'):
             parent_dir = os.path.dirname(output_path)
+
+            # In a workflow step, a file inside a Directory output is already in that output's dataset
+            if in_workflow and any(output_path.startswith(d + os.sep) for d in output_dirs):
+                continue
 
             # If parent directory is not already being processed, create dataset for it
             if parent_dir and parent_dir not in output_dirs:
@@ -116,6 +126,7 @@ def process_outputs(stage_out_result_file, create_item_metadata=False):
                     dataset_name = process_single_output_with_metadata(file_output_info, create_item_metadata)
                     if dataset_name:
                         created_datasets.append(dataset_name)
+                        dataset_dirs.append((dataset_name, parent_dir))
                 except Exception as e:
                     print(f"Error processing parent directory for file output {output_info.get('output_id')}: {e}")
             continue
@@ -125,6 +136,7 @@ def process_outputs(stage_out_result_file, create_item_metadata=False):
             dataset_name = process_single_output_with_metadata(output_info, create_item_metadata)
             if dataset_name:
                 created_datasets.append(dataset_name)
+                dataset_dirs.append((dataset_name, output_path))
         except Exception as e:
             print(f"Error processing output {output_info.get('output_id')}: {e}")
             continue
@@ -133,10 +145,22 @@ def process_outputs(stage_out_result_file, create_item_metadata=False):
         print(f"\n=== Created {len(created_datasets)} Dataset(s) ===")
         for dataset_name in created_datasets:
             print(f"  - {dataset_name}")
+        write_workflow_outputs_if_wanted(cwl_summary, dataset_dirs)
         return True
     else:
         print("No datasets created")
         return False
+
+
+def write_workflow_outputs_if_wanted(cwl_summary, dataset_dirs):
+    """Write _workflow_outputs.json (see workflow_outputs.py) for a workflow step; raises WorkflowOutputsError.
+
+    Never written for a job outside a workflow: writing it, or HySDS reading it, could fail a good job."""
+    if not workflow_outputs.is_workflow_job():
+        return
+    if not cwl_summary or not os.path.exists(cwl_summary):
+        return
+    workflow_outputs.write_workflow_outputs(cwl_summary, dataset_dirs)
 
 
 def process_single_output(primary_output, create_item_metadata=False):
@@ -303,10 +327,17 @@ if __name__ == '__main__':
         help='Create per-item metadata files for STAC items (default: False)'
     )
 
+    parser.add_argument(
+        '--cwl-summary',
+        default=None,
+        help='Path to the cwltool --write-summary JSON; for a workflow step, _workflow_outputs.json is written from it'
+    )
+
     args = parser.parse_args()
     try:
-        success = process_outputs(args.stage_out_result_file, args.create_item_metadata)
-    except hysds_metadata.OutputTargetError as e:
+        success = process_outputs(args.stage_out_result_file, args.create_item_metadata,
+                                  cwl_summary=args.cwl_summary)
+    except (hysds_metadata.OutputTargetError, workflow_outputs.WorkflowOutputsError) as e:
         print(f"FATAL: {e}", file=sys.stderr)
         sys.exit(1)
     sys.exit(0 if success else 1)

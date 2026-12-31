@@ -51,5 +51,5 @@ echo "=== Starting Stage Out Process ==="
 python /app/stage_out.py ${CWL_FILE} --json-output --cwl-summary ${PWD}/cwl_summary.json > /tmp/stage_out_result.json
 
 # Process outputs using Python to handle multiple outputs
-python /app/process_outputs.py /tmp/stage_out_result.json
+python /app/process_outputs.py /tmp/stage_out_result.json --cwl-summary ${PWD}/cwl_summary.json
 
