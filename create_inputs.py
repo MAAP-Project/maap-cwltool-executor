@@ -100,6 +100,15 @@ HTTP_RETRIES = 4
 def load_json_from_uri(uri):
     parsed = urllib.parse.urlparse(uri)
 
+    if parsed.scheme in ("", "file"):  # local path or file:// URL
+        path = urllib.parse.unquote(parsed.path) if parsed.scheme == "file" else uri
+        try:
+            with open(path) as f:
+                return json.load(f)
+        except (OSError, ValueError) as e:
+            print(f"Failed to read {uri}: {e}")
+            return None
+
     if parsed.scheme == "s3":
         bucket = parsed.netloc
         key = parsed.path.lstrip("/")
